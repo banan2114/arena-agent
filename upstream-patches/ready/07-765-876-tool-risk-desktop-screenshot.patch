@@ -1,0 +1,1092 @@
+From da7cb7116d2442af1f40c83bb605a89b94d28090 Mon Sep 17 00:00:00 2001
+From: banan2114 <89393349+banan2114@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 19:30:26 +0000
+Subject: [PATCH 1/4] Close #765 #876 (checked in code first)
+
+#765: 49 catalogue tools had no risk class and the halt gate blocked them even
+when read-only. fs.write_base64, desktop/input actuation and autonomous mission
+starts are dangerous; screenshots, emulator and capability changes are medium;
+reads (audit, digest, lists, ping) are safe. scenario.run stays derived per call.
+
+#876: screenshot_window with focus=false returned the pixels of whatever covers
+the window; it now refuses unless the window is in front. With focus=true the
+previously focused window is given back after the screenshot.
+
+Co-authored-by: arena-ai-coding-agent[bot] <298482267+arena-ai-coding-agent[bot]@users.noreply.github.com>
+---
+ arena/extension_bridge/policy.py           | 32 ++++++++++++++
+ arena/mcp/tool_desktop_app.py              | 32 ++++++++++++++
+ tests/test_control_halt.py                 |  7 ++-
+ tests/test_desktop_app_relative.py         |  3 +-
+ tests/test_desktop_screenshot_focus_876.py | 51 ++++++++++++++++++++++
+ tests/test_tool_risk_unknown_765.py        | 31 +++++++++++++
+ 6 files changed, 154 insertions(+), 2 deletions(-)
+ create mode 100644 tests/test_desktop_screenshot_focus_876.py
+ create mode 100644 tests/test_tool_risk_unknown_765.py
+
+diff --git a/arena/extension_bridge/policy.py b/arena/extension_bridge/policy.py
+index 122c5c5a..9bbbe6f6 100644
+--- a/arena/extension_bridge/policy.py
++++ b/arena/extension_bridge/policy.py
+@@ -92,6 +92,36 @@ _TRUSTED_HOSTS = {
+ }
+ 
+ 
++# #765: tools the three sets above did not name were "unknown", which the kill switch
++# blocked even when read-only and which the risk table did not rate at all. Each is
++# rated here: "dangerous" acts on the machine or starts autonomous work, "medium" changes
++# state or captures something, "safe" only reads.
++_CLASSIFIED_UNKNOWN_TOOLS: dict[str, str] = {
++    **{n: "dangerous" for n in (
++        "fs.write_base64",
++        "desktop_app.click_window_relative", "desktop_app.key_window", "desktop_app.type_window",
++        "input_helper.click", "input_helper.key", "input_helper.move", "input_helper.type",
++        "input_helper.launch", "input_helper.send_chat_command",
++        "mission.autopilot_start", "mission.autopilot_start_async", "mission.autopilot_from_goal",
++        "mission.autopilot_step",
++    )},
++    **{n: "medium" for n in (
++        "desktop_app.screenshot_window", "desktop_app.focus", "browser.shot",
++        "emulator.start", "emulator.stop", "emulator.attach",
++        "sys.notify", "capability_gap.record", "capability_gap.resolve", "capability_gap.promote",
++        "scenario.record", "audit.export",
++    )},
++    **{n: "safe" for n in (
++        "audit.classify", "audit.digest", "capability_gap.list", "capability_gap.report",
++        "desktop_app.find", "emulator.list", "emulator.providers", "exec.echo", "exec.ping",
++        "exec.snapshot", "hooks.list", "input_helper.health", "mission.autopilot_artifacts",
++        "mission.autopilot_cancel", "mission.autopilot_list", "mission.autopilot_report",
++        "mission.autopilot_status", "mission.control_status", "scenario.flight_report",
++        "scenario.records", "skill.list", "subagent.list",
++    )},
++}
++
++
+ def classify_tool_risk(tool: object) -> str:
+     name = str(tool or "").strip()
+     if any(name.startswith(prefix) for prefix in _DANGEROUS_PREFIXES) or name in _DANGEROUS_TOOLS:
+@@ -100,6 +130,8 @@ def classify_tool_risk(tool: object) -> str:
+         return "medium"
+     if name in _SAFE_TOOLS:
+         return "safe"
++    if name in _CLASSIFIED_UNKNOWN_TOOLS:
++        return _CLASSIFIED_UNKNOWN_TOOLS[name]
+     # v4.96.0: an agent-authored custom tool inherits the risk of the built-in
+     # tool it wraps (same idea as scenarios.runtime.derive_scenario_risk).
+     # Lazy import keeps policy<->custom_tools free of a load-time cycle; the
+diff --git a/arena/mcp/tool_desktop_app.py b/arena/mcp/tool_desktop_app.py
+index daeff50b..d891f656 100644
+--- a/arena/mcp/tool_desktop_app.py
++++ b/arena/mcp/tool_desktop_app.py
+@@ -190,7 +190,32 @@ def _shot_format(args: dict[str, Any]) -> str:
+     return str(args.get("format") or "image").lower()
+ 
+ 
++def _active_window_id(ctx) -> str | None:
++    """The id of the window in front right now, or None when the bridge cannot tell."""
++    res = _bridge_get(ctx, "/v1/desktop/active_window", {})
++    if not isinstance(res, dict) or not res.get("ok") or res.get("id") in (None, ""):
++        return None
++    return str(res["id"])
++
++
+ def _screenshot_window(ctx, args: dict[str, Any]) -> dict[str, Any]:
++    """Screenshot of one window; the foreground window is put back afterwards (#876).
++
++    Without a focus change the screen region of the window is only its own pixels when
++    the window is in front. A covered window used to return whatever was on top of it.
++    """
++    before = _active_window_id(ctx) if args.get("focus", True) else None
++    result = _screenshot_window_core(ctx, args)
++    if before is not None and isinstance(result, dict):
++        target_id = str((result.get("target") or {}).get("id") or (result.get("target") or {}).get("internal_id") or "")
++        after = _active_window_id(ctx)
++        if after is not None and after != before and after == target_id:
++            restored = _bridge_call(ctx, "/v1/desktop/focus", {"id": before, "verify": False, "timeout_ms": 1500})
++            result["focus_restored"] = bool(isinstance(restored, dict) and restored.get("ok"))
++    return result
++
++
++def _screenshot_window_core(ctx, args: dict[str, Any]) -> dict[str, Any]:
+     resolved = _resolve(ctx, args)
+     target = resolved.get("target")
+     if not target:
+@@ -203,6 +228,13 @@ def _screenshot_window(ctx, args: dict[str, Any]) -> dict[str, Any]:
+             return focus_res
+         if refreshed:
+             target = refreshed
++    else:
++        # focus=false: refuse unless this window is in front (fail closed), instead of
++        # returning the pixels of whatever covers it.
++        target_id = str(target.get("id") or target.get("internal_id") or "")
++        if _active_window_id(ctx) != target_id:
++            return {"ok": False, "error": "window_not_frontmost", "target": target,
++                    "message": "the window is covered; call again with focus=true or bring it forward"}
+     geom = _geom(target)
+     if not geom:
+         return {"ok": False, "error": "window_geometry_unavailable_after_focus" if focus_res else "window_geometry_unavailable", "target": target, "candidates": resolved.get("candidates", []), "focus": focus_res}
+diff --git a/tests/test_control_halt.py b/tests/test_control_halt.py
+index 1167725a..402ea9d8 100644
+--- a/tests/test_control_halt.py
++++ b/tests/test_control_halt.py
+@@ -127,9 +127,14 @@ def test_ext_call_blocked_while_halted_even_though_safe():
+ 
+ @pytest.mark.parametrize("non_readonly_tool", [
+     "totally.made_up",   # genuinely unknown -> fail closed
+-    "exec.ping",         # harmless but policy-unknown -> fail closed too
+ ])
+ def test_unknown_or_alias_tool_fail_closed_while_halted(non_readonly_tool):
+     ctrl._control_halt()
+     block = ctrl._agent_halt_block_for_tool(non_readonly_tool)
+     assert block is not None and block["risk"] == "unknown"
++
++
++def test_read_only_ping_passes_the_halt_gate_now_it_is_classified():
++    # #765: exec.ping is a liveness reply; it is rated safe, so a halted agent can still ask.
++    ctrl._control_halt()
++    assert ctrl._agent_halt_block_for_tool("exec.ping") is None
+diff --git a/tests/test_desktop_app_relative.py b/tests/test_desktop_app_relative.py
+index d3e5b65c..1a9227ed 100644
+--- a/tests/test_desktop_app_relative.py
++++ b/tests/test_desktop_app_relative.py
+@@ -139,7 +139,8 @@ def test_screenshot_window_uses_window_crop(monkeypatch):
+     payload = _text(handle_desktop_app_tool("desktop_app.screenshot_window", {"title": "Cheat Engine", "max_width": 500, "format": "base64"}, ctx=object()))
+     assert payload["ok"] is True
+     assert payload["target"]["title"] == "Cheat Engine"
+-    assert calls[3] == (
++    shots = [c for c in calls if c[0] == "/v1/desktop/screenshot"]
++    assert shots[0] == (
+         "/v1/desktop/screenshot",
+         {"format": "base64", "region_x": 20, "region_y": 20, "region_width": 1000, "region_height": 700, "quality": 80, "max_width": 500},
+     )
+diff --git a/tests/test_desktop_screenshot_focus_876.py b/tests/test_desktop_screenshot_focus_876.py
+new file mode 100644
+index 00000000..72f39813
+--- /dev/null
++++ b/tests/test_desktop_screenshot_focus_876.py
+@@ -0,0 +1,51 @@
++"""#876: screenshot_window does not return another window's pixels, and gives the foreground back."""
++from __future__ import annotations
++
++import arena.mcp.tool_desktop_app as app
++
++WINDOW = {"id": "W1", "internal_id": "W1", "title": "Cheat Engine", "x": 20, "y": 20, "width": 1000, "height": 700}
++
++
++def _run(monkeypatch, active_before, active_after, focus_args):
++    calls = []
++    actives = iter([active_before, active_after])
++
++    def fake_get(ctx, path, params=None):
++        calls.append(("GET", path))
++        if path == "/v1/desktop/active_window":
++            return {"ok": True, "id": next(actives, active_after)}
++        if path == "/v1/desktop/windows":
++            return {"ok": True, "windows": [WINDOW]}
++        return {"ok": True, "format": "base64", "encoding": "png", "data": "abc"}
++
++    def fake_call(ctx, path, payload):
++        calls.append(("POST", path, payload))
++        return {"ok": True}
++
++    monkeypatch.setattr(app, "_bridge_get", fake_get)
++    monkeypatch.setattr(app, "_bridge_call", fake_call)
++    monkeypatch.setattr(app, "_refocus_and_reresolve", lambda ctx, args, target: ({"ok": True}, None))
++    monkeypatch.setattr(app, "_resolve", lambda ctx, args: {"target": WINDOW})
++    monkeypatch.setattr(app, "_geom", lambda target: {"x": 20, "y": 20, "width": 1000, "height": 700})
++    monkeypatch.setattr(app, "_shot_format", lambda args: "base64")
++    res = app._screenshot_window(object(), {"title": "Cheat Engine", **focus_args})
++    return res, calls
++
++
++def test_covered_window_without_focus_is_refused_not_photographed(monkeypatch):
++    res, calls = _run(monkeypatch, active_before="OTHER", active_after="OTHER", focus_args={"focus": False})
++    assert res["ok"] is False and res["error"] == "window_not_frontmost"
++    assert not any(c[1] == "/v1/desktop/screenshot" for c in calls)
++
++
++def test_frontmost_window_without_focus_is_photographed(monkeypatch):
++    res, calls = _run(monkeypatch, active_before="W1", active_after="W1", focus_args={"focus": False})
++    assert res["ok"] is True
++    assert any(c[1] == "/v1/desktop/screenshot" for c in calls)
++
++
++def test_focus_is_given_back_after_the_screenshot(monkeypatch):
++    res, calls = _run(monkeypatch, active_before="EDITOR", active_after="W1", focus_args={})
++    restores = [c for c in calls if c[0] == "POST" and c[1] == "/v1/desktop/focus" and c[2].get("id") == "EDITOR"]
++    assert restores, calls
++    assert res["focus_restored"] is True
+diff --git a/tests/test_tool_risk_unknown_765.py b/tests/test_tool_risk_unknown_765.py
+new file mode 100644
+index 00000000..9e78b2d8
+--- /dev/null
++++ b/tests/test_tool_risk_unknown_765.py
+@@ -0,0 +1,31 @@
++"""#765: every MCP tool has a risk class, and the halt gate lets read-only tools through."""
++from __future__ import annotations
++
++from arena.extension_bridge.policy import classify_tool_risk
++from arena.mcp.tool_registry import MCP_TOOLS
++
++# scenario.run is unknown on purpose: its risk is derived per invocation from the tools it wraps.
++DERIVED_PER_CALL = {"scenario.run"}
++
++
++def test_no_catalogue_tool_is_unknown():
++    unknown = sorted(t["name"] for t in MCP_TOOLS if classify_tool_risk(t["name"]) == "unknown")
++    assert set(unknown) <= DERIVED_PER_CALL, unknown
++
++
++def test_acting_tools_are_dangerous_and_read_only_ones_safe():
++    assert classify_tool_risk("fs.write_base64") == "dangerous"
++    assert classify_tool_risk("mission.autopilot_start") == "dangerous"
++    assert classify_tool_risk("input_helper.click") == "dangerous"
++    assert classify_tool_risk("audit.digest") == "safe"
++    assert classify_tool_risk("exec.ping") == "safe"
++    assert classify_tool_risk("desktop_app.screenshot_window") == "medium"
++
++
++def test_halt_gate_blocks_actuation_but_not_reading(monkeypatch):
++    import arena.control as control
++
++    monkeypatch.setattr(control, "_agent_halt_reason", lambda: {"halted": True, "reason": "test"})
++    assert control._agent_halt_block_for_tool("audit.digest") is None
++    blocked = control._agent_halt_block_for_tool("fs.write_base64")
++    assert blocked is not None and blocked["risk"] == "dangerous"
+-- 
+2.39.5
+
+
+From 34c19ad8a9c9a5c6a264a74989293aba46f11d1b Mon Sep 17 00:00:00 2001
+From: banan2114 <89393349+banan2114@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 19:33:55 +0000
+Subject: [PATCH 2/4] Fix #758 funnel takeover guard, #840 per-call transport
+ budget, #846 selection check on tools/call
+
+Co-authored-by: arena-ai-coding-agent[bot] <298482267+arena-ai-coding-agent[bot]@users.noreply.github.com>
+---
+ arena/admin/tailscale.py        | 20 +++++++
+ arena/mcp/sdk_server.py         | 27 +++++++++-
+ tests/test_batch_758_840_846.py | 94 +++++++++++++++++++++++++++++++++
+ 3 files changed, 140 insertions(+), 1 deletion(-)
+ create mode 100644 tests/test_batch_758_840_846.py
+
+diff --git a/arena/admin/tailscale.py b/arena/admin/tailscale.py
+index bb22acff..f7509a5c 100644
+--- a/arena/admin/tailscale.py
++++ b/arena/admin/tailscale.py
+@@ -47,11 +47,22 @@ def sys_funnel_status(*, subprocess_kwargs: Callable[[], dict[str, Any]] | None
+     return result
+ 
+ 
++def _funnel_published_port(ts: str, sp_kwargs: dict[str, Any]) -> int | None:
++    """The local port the tailnet funnel currently publishes, or None when no funnel is up (#758)."""
++    try:
++        out = subprocess.run([ts, "funnel", "status"], capture_output=True, text=True, timeout=10, **sp_kwargs)
++    except (OSError, subprocess.SubprocessError):
++        return None
++    match = re.search(r"(?:127\.0\.0\.1|localhost):(\d+)", (out.stdout or "") + (out.stderr or ""))
++    return int(match.group(1)) if match else None
++
++
+ def tailscale_funnel_action(
+     action: str,
+     port: int,
+     *,
+     subprocess_kwargs: Callable[[], dict[str, Any]] | None = None,
++    takeover: bool = False,
+ ) -> dict[str, Any]:
+     action = (action or "").lower()
+     if action not in ("start", "stop", "status"):
+@@ -72,6 +83,15 @@ def tailscale_funnel_action(
+         sp_kwargs.update(subprocess_kwargs())
+ 
+     if action == "start":
++        # #758: `funnel --bg` moves the public address to this bridge. A second bridge on the
++        # same machine used to take it from the running one without a word; refuse unless asked.
++        published = _funnel_published_port(ts, sp_kwargs)
++        if published is not None and published != int(port) and not takeover:
++            return {
++                "ok": False, "action": action, "port": int(port), "funnel_port": published,
++                "error": (f"the funnel already publishes port {published}; starting it on port {port} "
++                          "would take the public address from that bridge. Pass takeover=true to do it anyway."),
++            }
+         try:
+             result = subprocess.run(
+                 [ts, "funnel", "--bg", str(port)],
+diff --git a/arena/mcp/sdk_server.py b/arena/mcp/sdk_server.py
+index ee2de404..6af217f1 100644
+--- a/arena/mcp/sdk_server.py
++++ b/arena/mcp/sdk_server.py
+@@ -169,6 +169,24 @@ def _refusing_invalid(app: Any, *, require_method: bool = False) -> Any:
+     return wrapped
+ 
+ 
++TOOL_CALL_MAX_S = 1800.0
++
++
++def _call_budget(arguments: Any) -> float:
++    """How long the transport waits for one tools/call (#840).
++
++    The fixed TOOL_CALL_S cut off a call whose own timeout was longer (the tool kept running).
++    A call that asks for a longer timeout gets it plus a margin, up to TOOL_CALL_MAX_S.
++    """
++    budget = TOOL_CALL_S
++    if isinstance(arguments, dict):
++        for key, scale in (("timeout", 1.0), ("timeout_ms", 0.001)):
++            raw = arguments.get(key)
++            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
++                budget = max(budget, min(float(raw) * scale, TOOL_CALL_MAX_S) + 15.0)
++    return min(budget, TOOL_CALL_MAX_S)
++
++
+ def _selected(tools: list[dict[str, Any]], wanted: catalogue.Selection | None) -> list[dict[str, Any]]:
+     """The tools of the selection the request asked for; a name that matches nothing is refused."""
+     if wanted is None:
+@@ -212,6 +230,13 @@ class SdkMcp:
+         self, request_context: ServerRequestContext[Any], params: CallToolRequestParams
+     ) -> CallToolResult:
+         request_id = _sdk_request_id(request_context)
++        wanted = _SELECTION.get()
++        if wanted is not None:
++            # #846: /mcp?tools=... filters the listing, and the call must honour the same set.
++            listed = self._ctx.handle_rpc({"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}})
++            allowed = {t["name"] for t in _selected(listed["result"]["tools"], wanted)} if listed and "result" in listed else set()
++            if params.name not in allowed:
++                raise MCPError(-32602, f"tool {params.name} is not in the selection this endpoint serves")
+         msg = {
+             "jsonrpc": "2.0",
+             "id": request_id,
+@@ -221,7 +246,7 @@ class SdkMcp:
+         try:
+             out = await asyncio.wait_for(
+                 asyncio.get_running_loop().run_in_executor(self._ctx.executor, self._ctx.handle_rpc, msg),
+-                timeout=TOOL_CALL_S,
++                timeout=_call_budget(params.arguments),
+             )
+         except asyncio.TimeoutError:
+             raise MCPError(-32000, "MCP tools/call timed out in bridge transport; the tool may still be running") from None
+diff --git a/tests/test_batch_758_840_846.py b/tests/test_batch_758_840_846.py
+new file mode 100644
+index 00000000..e638af26
+--- /dev/null
++++ b/tests/test_batch_758_840_846.py
+@@ -0,0 +1,94 @@
++"""Regression tests for IvanSkainet/arena-agent #758, #840, #846 (checked in code first)."""
++from __future__ import annotations
++
++import asyncio
++import types
++
++import pytest
++
++from arena.admin import tailscale
++from arena.mcp import catalogue, sdk_server
++
++
++# ---- #840: a call's own timeout is honoured by the transport
++def test_840_budget_follows_the_calls_own_timeout():
++    assert sdk_server._call_budget({}) == sdk_server.TOOL_CALL_S
++    assert sdk_server._call_budget({"timeout": 600}) == 615.0
++    assert sdk_server._call_budget({"timeout": 99999}) == sdk_server.TOOL_CALL_MAX_S
++    assert sdk_server._call_budget({"timeout": -5}) == sdk_server.TOOL_CALL_S
++    assert sdk_server._call_budget({"timeout_ms": 300000}) == 315.0
++
++
++# ---- #758: a second bridge does not take the funnel silently
++class _Run:
++    def __init__(self, stdout=""):
++        self.stdout = stdout
++        self.stderr = ""
++        self.returncode = 0
++
++
++def _fake_run(status_text, calls):
++    def run(cmd, **_kw):
++        calls.append(cmd)
++        if cmd[1:3] == ["funnel", "status"]:
++            return _Run(status_text)
++        return _Run("")
++    return run
++
++
++@pytest.fixture()
++def ts_binary(monkeypatch):
++    monkeypatch.setattr(tailscale, "which_windows_or_path", lambda *_a, **_k: "/usr/bin/tailscale")
++
++
++def test_758_refuses_when_another_port_holds_the_funnel(ts_binary, monkeypatch):
++    calls = []
++    monkeypatch.setattr(tailscale.subprocess, "run", _fake_run("https://x.ts.net (Funnel on)\n|-- / proxy http://127.0.0.1:8765", calls))
++    res = tailscale.tailscale_funnel_action("start", 8800)
++    assert res["ok"] is False and res["funnel_port"] == 8765
++    assert not any(c[1:3] == ["funnel", "--bg"] for c in calls)
++
++
++def test_758_same_port_or_explicit_takeover_starts(ts_binary, monkeypatch):
++    calls = []
++    monkeypatch.setattr(tailscale.subprocess, "run", _fake_run("proxy http://127.0.0.1:8765", calls))
++    tailscale.tailscale_funnel_action("start", 8765)
++    assert any(c[1:3] == ["funnel", "--bg"] for c in calls)
++    calls.clear()
++    tailscale.tailscale_funnel_action("start", 8800, takeover=True)
++    assert any(c[1:3] == ["funnel", "--bg"] for c in calls)
++
++
++# ---- #846: the call honours the selection the endpoint serves
++def _ctx(tools):
++    def handle_rpc(msg):
++        if msg["method"] == "tools/list":
++            return {"jsonrpc": "2.0", "id": 0, "result": {"tools": tools}}
++        return {"jsonrpc": "2.0", "id": msg["id"], "result": {"content": [{"type": "text", "text": "ran"}]}}
++    return types.SimpleNamespace(handle_rpc=handle_rpc, executor=None)
++
++
++def _call(name, selection):
++    from concurrent.futures import ThreadPoolExecutor
++    tools = [{"name": "fs.read", "description": "", "inputSchema": {"type": "object"}},
++             {"name": "exec.exec", "description": "", "inputSchema": {"type": "object"}}]
++    ctx = _ctx(tools)
++    ctx.executor = ThreadPoolExecutor(max_workers=1)
++    mcp = sdk_server.SdkMcp(ctx)
++    token = sdk_server._SELECTION.set(selection)
++    try:
++        params = types.SimpleNamespace(name=name, arguments={})
++        rc = types.SimpleNamespace(request_id=1)
++        return asyncio.run(mcp._call_tool(rc, params))
++    finally:
++        sdk_server._SELECTION.reset(token)
++        ctx.executor.shutdown(wait=False)
++
++
++def test_846_a_tool_outside_the_selection_is_refused():
++    selection = catalogue.parse("fs") if hasattr(catalogue, "parse") else None
++    if selection is None:
++        pytest.skip("catalogue has no parse() in this build")
++    with pytest.raises(sdk_server.MCPError) as err:
++        _call("exec.exec", selection)
++    assert err.value.code == -32602
+-- 
+2.39.5
+
+
+From 7f432b4cca0d62eef193fb2d8cb70fc8c8b499d5 Mon Sep 17 00:00:00 2001
+From: banan2114 <89393349+banan2114@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 19:43:56 +0000
+Subject: [PATCH 3/4] Fix #267/#209 test runs use a private agent home; #454
+ dashboard token exchanged for a cookie, log masking; #881 fs.read checks the
+ file it opened
+
+Co-authored-by: arena-ai-coding-agent[bot] <298482267+arena-ai-coding-agent[bot]@users.noreply.github.com>
+---
+ AGENTS.md                                     |   3 +
+ arena/files/open_checked.py                   |  63 +++++++++
+ arena/gui/handlers.py                         |  16 ++-
+ arena/gui/session_exchange.py                 |  68 ++++++++++
+ arena/mcp/fs_read.py                          |  19 ++-
+ arena/mcp/tool_fs.py                          |  11 +-
+ tests/conftest.py                             |  19 +++
+ tests/test_dashboard_token_exchange_454.py    | 120 ++++++++++++++++++
+ tests/test_open_checked_881.py                |  69 ++++++++++
+ ..._test_run_isolated_from_live_bridge_267.py |  33 +++++
+ 10 files changed, 412 insertions(+), 9 deletions(-)
+ create mode 100644 arena/files/open_checked.py
+ create mode 100644 arena/gui/session_exchange.py
+ create mode 100644 tests/test_dashboard_token_exchange_454.py
+ create mode 100644 tests/test_open_checked_881.py
+ create mode 100644 tests/test_test_run_isolated_from_live_bridge_267.py
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 9cf65f60..7b759de9 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -205,6 +205,9 @@ once; none is guesswork.
+   with `-p no:randomly` before blaming your own change.
+ - Do **not** run `tests/e2e/test_bridge_live.py` through the bridge: it rotates
+   the live bearer token and takes the running service down (issue #209).
++  The suite itself now runs with `ARENA_AGENT_HOME` and `ARENA_TOKEN_FILE`
++  pointed at a private temp directory (`tests/conftest.py`, #267/#209), so a
++  test that writes state without naming a path no longer reaches the real token.
+ - A stale, inaccessible `%TEMP%\pytest-of-<user>` makes every `tmp_path` test
+   error out at once (2064 of them, in one observed run). Symptom is
+   `PermissionError: [WinError 5]` inside pytest's own `getbasetemp`. Work around
+diff --git a/arena/files/open_checked.py b/arena/files/open_checked.py
+new file mode 100644
+index 00000000..c7581438
+--- /dev/null
++++ b/arena/files/open_checked.py
+@@ -0,0 +1,63 @@
++"""Open a file, then check what was opened (#881).
++
++A file tool that checks a path and then opens that path by name leaves a window: a
++symlink put in place between the two steps is followed to a file the check never saw.
++Here the order is reversed. The file is opened (links are followed, as they always were), the path the descriptor
++really refers to is read back from the kernel, and the caller's rule is asked about that
++path. A link is therefore judged by its target, which is what gets read. The read then goes through the
++descriptor the rule was asked about.
++
++Linux reads the path from ``/proc/self/fd``. macOS asks ``F_GETPATH``. Elsewhere the
++read-back is not available, so the result is no stronger than the check before the open.
++"""
++from __future__ import annotations
++
++import os
++import sys
++from collections.abc import Callable
++from pathlib import Path
++from typing import IO
++
++_BINARY = getattr(os, "O_BINARY", 0)
++
++
++class OpenRefused(PermissionError):
++    """The file the descriptor refers to is not one the rule allows."""
++
++
++def _opened_path(fd: int) -> Path | None:
++    if sys.platform.startswith("linux"):
++        try:
++            return Path(os.readlink(f"/proc/self/fd/{fd}"))
++        except OSError:
++            return None
++    if sys.platform == "darwin":
++        try:
++            import ctypes  # noqa: PLC0415
++            import fcntl  # noqa: PLC0415
++            buf = ctypes.create_string_buffer(1024)
++            fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), buf)
++            return Path(buf.value.decode("utf-8", "replace"))
++        except (OSError, ValueError):
++            return None
++    return None
++
++
++def open_verified(path: str | os.PathLike[str], recheck: Callable[[Path], str | None],
++                  mode: str = "rb") -> IO:
++    """Open ``path`` for reading and refuse it when ``recheck`` says so about the file opened.
++
++    ``recheck`` gets the path the descriptor refers to and returns a refusal reason or None.
++    Raises ``OpenRefused`` with that reason, before anything is read.
++    """
++    fd = os.open(os.fspath(path), os.O_RDONLY | _BINARY)
++    try:
++        actual = _opened_path(fd)
++        if actual is not None:
++            reason = recheck(actual)
++            if reason is not None:
++                raise OpenRefused(reason)
++        return os.fdopen(fd, mode)
++    except BaseException:
++        os.close(fd)
++        raise
+diff --git a/arena/gui/handlers.py b/arena/gui/handlers.py
+index e61b0f59..6abc65f2 100644
+--- a/arena/gui/handlers.py
++++ b/arena/gui/handlers.py
+@@ -12,6 +12,7 @@ from aiohttp import web
+ 
+ from arena.app_keys import APP_CFG
+ from arena.auth.compare import secrets_equal
++from arena.gui import session_exchange
+ from arena.gui.templates import DASHBOARD_V2_HTML, GUI_LOGIN_HTML
+ from arena.handler_context import GuiHandlerContext
+ 
+@@ -34,7 +35,9 @@ def make_gui_handlers(ctx: GuiHandlerContext) -> GuiHandlers:
+         url_token = request.query.get("token", "")
+         # nosemgrep: nan-injection -- bool() on a string tests non-emptiness; NaN/Inf are float-only concerns and cannot come from a string here.
+         valid_token = bool(url_token) and secrets_equal(url_token, cfg["token"])
+-        if not valid_token:
++        if valid_token:
++            return session_exchange.redirect_without_token(request, cfg["token"])
++        if not session_exchange.session_is_valid(request, cfg["token"]):
+             return web.Response(text=GUI_LOGIN_HTML, content_type="text/html", charset="utf-8")
+         return web.Response(text=DASHBOARD_V2_HTML, content_type="text/html", charset="utf-8")
+ 
+@@ -152,10 +155,13 @@ def make_gui_handlers(ctx: GuiHandlerContext) -> GuiHandlers:
+         # nosemgrep: nan-injection -- bool() on a string tests non-emptiness; NaN/Inf are float-only concerns and cannot come from a string here.
+         valid_token = bool(url_token) and secrets_equal(url_token, cfg["token"])
+ 
+-        # No valid URL token — show login page.
+-        # (We require the token in the URL because the dashboard HTML needs it for API calls.)
+-        if not valid_token:
++        # A valid URL token is exchanged for a session cookie: the address bar, history and
++        # Referer lose the token (#454). A live cookie opens the page the same way.
++        if valid_token:
++            return session_exchange.redirect_without_token(request, cfg["token"])
++        if not session_exchange.session_is_valid(request, cfg["token"]):
+             return web.Response(text=GUI_LOGIN_HTML, content_type="text/html", charset="utf-8")
++        url_token = cfg["token"]
+         try:
+             # Try multiple locations for the dashboard.
+             candidates = [
+@@ -165,7 +171,7 @@ def make_gui_handlers(ctx: GuiHandlerContext) -> GuiHandlers:
+             for html_path in candidates:
+                 if html_path.exists():
+                     html = html_path.read_text(encoding="utf-8")
+-                    # Embed ONLY the URL token — never fall back to cfg["token"].
++                    # Embed the token the page was authorised with (URL exchange or cookie).
+                     import html as _html_mod
+                     html = html.replace("{{TOKEN}}", _html_mod.escape(url_token))
+                     html = html.replace("{{VERSION}}", _html_mod.escape(ctx.version))
+diff --git a/arena/gui/session_exchange.py b/arena/gui/session_exchange.py
+new file mode 100644
+index 00000000..fd38865e
+--- /dev/null
++++ b/arena/gui/session_exchange.py
+@@ -0,0 +1,68 @@
++"""Dashboard sign-in by URL token, exchanged for a cookie (#454).
++
++``/gui?token=...`` used to serve the page with the token in the address bar. The
++address then sits in browser history, in the ``Referer`` of every outbound link, and
++in any log that keeps the request line. Now a valid URL token is exchanged once:
++the bridge answers ``302`` to the same page without the token and sets a cookie that
++carries a random session id. The id is not the bridge token. It is bound to a
++fingerprint of the token it was issued under, so rotating the token signs every
++dashboard out at once.
++"""
++from __future__ import annotations
++
++import hashlib
++import secrets
++import time
++from urllib.parse import urlencode
++
++from aiohttp import web
++
++COOKIE = "arena_gui_session"
++MAX_AGE_S = 8 * 3600
++_MAX_SESSIONS = 64
++_sessions: dict[str, tuple[str, float]] = {}
++
++
++def _fingerprint(token: str) -> str:
++    return hashlib.sha256(token.encode("utf-8")).hexdigest()
++
++
++def _purge(now: float) -> None:
++    for sid in [s for s, (_, exp) in _sessions.items() if exp <= now]:
++        _sessions.pop(sid, None)
++    while len(_sessions) >= _MAX_SESSIONS:
++        _sessions.pop(next(iter(_sessions)))
++
++
++def redirect_without_token(request: web.Request, token: str) -> web.Response:
++    """302 to the same page with ``token`` removed from the query, carrying a new session cookie."""
++    now = time.time()
++    _purge(now)
++    sid = secrets.token_urlsafe(32)
++    _sessions[sid] = (_fingerprint(token), now + MAX_AGE_S)
++    rest = [(k, v) for k, v in request.query.items() if k != "token"]
++    location = request.path + (("?" + urlencode(rest)) if rest else "")
++    return web.Response(
++        status=302,
++        headers={
++            "Location": location,
++            "Cache-Control": "no-store",
++            "Set-Cookie": (f"{COOKIE}={sid}; Path=/gui; HttpOnly; SameSite=Strict; "
++                           f"Max-Age={MAX_AGE_S}"),
++        },
++    )
++
++
++def session_is_valid(request: web.Request, token: str) -> bool:
++    """True when the request carries a live session cookie issued under the current token."""
++    sid = request.cookies.get(COOKIE, "")
++    if not sid:
++        return False
++    entry = _sessions.get(sid)
++    if entry is None:
++        return False
++    fingerprint, expires = entry
++    if expires <= time.time():
++        _sessions.pop(sid, None)
++        return False
++    return secrets.compare_digest(fingerprint, _fingerprint(token))
+diff --git a/arena/mcp/fs_read.py b/arena/mcp/fs_read.py
+index 3342c2ac..bb270b07 100644
+--- a/arena/mcp/fs_read.py
++++ b/arena/mcp/fs_read.py
+@@ -15,8 +15,12 @@ from __future__ import annotations
+ import codecs
+ import os
+ import stat
++from collections.abc import Callable
++from pathlib import Path
+ from typing import Any, BinaryIO
+ 
++from arena.files.open_checked import OpenRefused, open_verified
++
+ DEFAULT_MAX_BYTES = 200_000
+ 
+ # What is known about the bytes after the ones that were read.
+@@ -60,8 +64,13 @@ def _notice(shown: int, left: int, known: str) -> str:
+     )
+ 
+ 
+-def read_answer(path: str | os.PathLike[str], wanted: Any = None) -> dict[str, Any]:
+-    """Read the file at `path` and return the MCP answer of `fs.read`."""
++def read_answer(path: str | os.PathLike[str], wanted: Any = None,
++                recheck: Callable[[Path], str | None] | None = None) -> dict[str, Any]:
++    """Read the file at `path` and return the MCP answer of `fs.read`.
++
++    ``recheck`` (#881), when given, is asked about the file the read really opens; a refusal
++    is returned as the tool's error, and the file is never read.
++    """
+     limit = DEFAULT_MAX_BYTES if wanted is None else wanted
+     if isinstance(limit, int) and limit < 0:
+         # `read(-1)` means "to the end" in Python. Here it would be a limit
+@@ -70,7 +79,11 @@ def read_answer(path: str | os.PathLike[str], wanted: Any = None) -> dict[str, A
+             "isError": True,
+             "content": [{"type": "text", "text": f"ERROR: max_bytes must be 0 or more, got {limit}"}],
+         }
+-    with open(path, "rb") as handle:
++    try:
++        handle = open_verified(path, recheck, "rb") if recheck is not None else open(path, "rb")
++    except OpenRefused as refused:
++        return {"isError": True, "content": [{"type": "text", "text": f"BLOCKED: {refused}"}]}
++    with handle:
+         data = handle.read(limit)
+         left, known = _left(handle, len(data), limit)
+     if not left:
+diff --git a/arena/mcp/tool_fs.py b/arena/mcp/tool_fs.py
+index 9d72bb5a..22efef15 100644
+--- a/arena/mcp/tool_fs.py
++++ b/arena/mcp/tool_fs.py
+@@ -49,6 +49,13 @@ def _validate_home_path(path: str, ctx, action: str = "accessing", *, write: boo
+ 
+ 
+ 
++def _opened_refusal(actual: Path, ctx, action: str) -> str | None:
++    """The same rules as ``_validate_home_path``, asked about the file a read opened (#881)."""
++    if not ctx.under_root(actual, Path.home().resolve()):
++        return "path outside home directory"
++    return fs_policy.refusal(actual, action, resolved=actual)
++
++
+ def _safe_edit_text_result(result: dict[str, Any]) -> dict[str, Any]:
+     if not result.get("ok"):
+         return {"isError": True, "content": [{"type": "text", "text": f"ERROR: {result.get('error', 'unknown error')}"}]}
+@@ -95,7 +102,9 @@ def handle_fs_tool(name: str, args: dict[str, Any], *, ctx) -> dict[str, Any] |
+ 
+     try:
+         if name == "fs.read":
+-            return read_answer(path, args.get("max_bytes"))
++            # #881: the file really opened is checked too, not only the path that was resolved.
++            return read_answer(path, args.get("max_bytes"),
++                               recheck=lambda actual: _opened_refusal(actual, ctx, _REFUSAL_VERBS.get("read", "accessing")))
+         if name in {"fs.write", "fs.write_base64"}:
+             return store(path, wanted_bytes(name, args))
+         if name == "fs.list":
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 2fe509b0..9e125bb3 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -39,9 +39,12 @@ reviewable act instead of a silent `urlopen`.
+ """
+ from __future__ import annotations
+ 
++import atexit
+ import ipaddress
+ import os
++import shutil
+ import socket
++import tempfile
+ from typing import Any
+ 
+ import pytest
+@@ -312,6 +315,22 @@ def _hide_ambient_arena_configuration() -> None:
+     """
+     for name in _ambient_arena_variables():
+         del os.environ[name]
++    _private_agent_home_for_the_run()
++
++
++def _private_agent_home_for_the_run() -> None:
++    """Point the agent home and token file at a directory this run owns (#267, #209).
++
++    With no ``ARENA_AGENT_HOME`` the bridge's home is the developer's own, and the token
++    file is in it. A test that rotates the token or writes state without naming a path
++    then rotates the token of the bridge running on the same machine: that bridge goes
++    401 and the operator has to copy the new token by hand. Nothing in the suite should
++    reach the real token, so every run gets a private home that is removed at exit.
++    """
++    home = tempfile.mkdtemp(prefix="arena-test-home-")
++    atexit.register(shutil.rmtree, home, ignore_errors=True)
++    os.environ["ARENA_AGENT_HOME"] = home
++    os.environ["ARENA_TOKEN_FILE"] = os.path.join(home, "token.txt")
+ 
+ 
+ @pytest.fixture(scope="module")
+diff --git a/tests/test_dashboard_token_exchange_454.py b/tests/test_dashboard_token_exchange_454.py
+new file mode 100644
+index 00000000..ce0f925b
+--- /dev/null
++++ b/tests/test_dashboard_token_exchange_454.py
+@@ -0,0 +1,120 @@
++"""#454: the dashboard token leaves the address bar after one visit.
++
++A valid ``?token=`` is exchanged for a cookie (302, no token in the Location). The cookie is
++not the bridge token and stops working when the token rotates. The request log masks the token.
++"""
++from __future__ import annotations
++
++import re
++
++import pytest
++from aiohttp import web
++from aiohttp.test_utils import TestClient, TestServer
++
++from arena.app_keys import APP_CFG
++from arena.gui import session_exchange
++from arena.gui.handlers import make_gui_handlers
++from arena.observability.redact import redact_string
++
++TOKEN = "t" * 43
++
++
++class _Ctx:
++    version = "test"
++    bridge_dir = None
++    cors_json_response = staticmethod(lambda body, status=200: web.json_response(body, status=status))
++
++
++@pytest.fixture()
++def app(tmp_path, monkeypatch):
++    monkeypatch.setattr(_Ctx, "bridge_dir", tmp_path)
++    (tmp_path / "dashboard").mkdir()
++    (tmp_path / "dashboard" / "index.html").write_text("<script>window.ARENA_TOKEN=\"{{TOKEN}}\";</script>")
++    handlers = make_gui_handlers(_Ctx())
++    application = web.Application()
++    application[APP_CFG] = {"token": TOKEN}
++    application.router.add_get("/gui", handlers.gui)
++    application.router.add_get("/gui/v2", handlers.gui_v2)
++    return application
++
++
++async def _client(app):
++    server = TestServer(app)
++    client = TestClient(server)
++    await client.start_server()
++    return client
++
++
++@pytest.mark.asyncio
++async def test_valid_url_token_is_exchanged_and_removed_from_location(app):
++    client = await _client(app)
++    try:
++        resp = await client.get(f"/gui?token={TOKEN}", allow_redirects=False)
++        assert resp.status == 302
++        assert TOKEN not in resp.headers["Location"]
++        assert "token=" not in resp.headers["Location"]
++        cookie = resp.headers["Set-Cookie"]
++        assert "HttpOnly" in cookie and "SameSite=Strict" in cookie and "Path=/gui" in cookie
++        assert TOKEN not in cookie
++    finally:
++        await client.close()
++
++
++@pytest.mark.asyncio
++async def test_cookie_opens_the_dashboard_without_the_token_in_the_url(app):
++    client = await _client(app)
++    try:
++        resp = await client.get(f"/gui?token={TOKEN}", allow_redirects=False)
++        sid = re.search(r"arena_gui_session=([^;]+)", resp.headers["Set-Cookie"]).group(1)
++        page = await client.get("/gui", cookies={session_exchange.COOKIE: sid})
++        assert page.status == 200
++        assert TOKEN in await page.text()
++    finally:
++        await client.close()
++
++
++@pytest.mark.asyncio
++async def test_no_token_and_no_cookie_shows_login(app):
++    client = await _client(app)
++    try:
++        page = await client.get("/gui")
++        text = await page.text()
++        assert page.status == 200
++        assert TOKEN not in text
++    finally:
++        await client.close()
++
++
++@pytest.mark.asyncio
++async def test_rotating_the_token_signs_the_session_out(app):
++    client = await _client(app)
++    try:
++        resp = await client.get(f"/gui?token={TOKEN}", allow_redirects=False)
++        sid = re.search(r"arena_gui_session=([^;]+)", resp.headers["Set-Cookie"]).group(1)
++        app[APP_CFG]["token"] = "r" * 43  # the bridge rotated its token
++        page = await client.get("/gui", cookies={session_exchange.COOKIE: sid})
++        assert TOKEN not in await page.text()
++    finally:
++        await client.close()
++
++
++@pytest.mark.asyncio
++async def test_a_wrong_token_in_the_url_gets_no_cookie(app):
++    client = await _client(app)
++    try:
++        resp = await client.get("/gui?token=wrong", allow_redirects=False)
++        assert resp.status == 200
++        assert "Set-Cookie" not in resp.headers
++    finally:
++        await client.close()
++
++
++@pytest.mark.parametrize("line", [
++    f"GET /gui?token={TOKEN} HTTP/1.1",
++    "GET /v1/info?foo=1&token=ZZZ999QQQzzzz HTTP/1.1",
++    "Referer: https://x.test/gui?token=ab%20cdefghijkl",
++])
++def test_the_request_log_masks_the_query_token(line):
++    masked = redact_string(line)
++    assert "token=" not in masked or "<redacted" in masked
++    assert TOKEN not in masked and "ZZZ999QQQzzzz" not in masked and "ab%20cdefghijkl" not in masked
+diff --git a/tests/test_open_checked_881.py b/tests/test_open_checked_881.py
+new file mode 100644
+index 00000000..9509d51c
+--- /dev/null
++++ b/tests/test_open_checked_881.py
+@@ -0,0 +1,69 @@
++"""#881: a file tool asks the rule about the file it opened, and refuses a link in the last component."""
++from __future__ import annotations
++
++import os
++import sys
++
++import pytest
++
++from arena.files.open_checked import OpenRefused, open_verified
++from arena.mcp.fs_read import read_answer
++
++pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="read-back of the descriptor is Linux here")
++
++
++def _text(answer):
++    return "".join(c["text"] for c in answer["content"])
++
++
++def test_a_plain_file_is_read_and_the_rule_sees_its_own_path(tmp_path):
++    target = tmp_path / "notes.txt"
++    target.write_text("hello", encoding="utf-8")
++    seen = []
++    answer = read_answer(target, None, recheck=lambda p: seen.append(p) or None)
++    assert _text(answer).startswith("hello")
++    assert seen == [target.resolve()]
++
++
++def test_the_rule_is_asked_about_the_target_not_the_link(tmp_path):
++    real = tmp_path / "real.txt"
++    real.write_text("payload", encoding="utf-8")
++    link = tmp_path / "innocent.txt"
++    link.symlink_to(real)
++    seen = []
++    answer = read_answer(link, None, recheck=lambda p: seen.append(p) or None)
++    assert "payload" in _text(answer)
++    assert seen == [real.resolve()], "the rule must see the file that was opened"
++
++
++def test_a_target_the_rule_refuses_is_not_read(tmp_path):
++    secret = tmp_path / ".env"
++    secret.write_text("TOKEN=abc", encoding="utf-8")
++    link = tmp_path / "looks_fine.txt"
++    link.symlink_to(secret)
++
++    def refuse_env(actual):
++        return "sensitive file" if actual.name == ".env" else None
++
++    answer = read_answer(link, None, recheck=refuse_env)
++    assert answer["isError"] is True
++    assert "TOKEN" not in _text(answer)
++    assert "sensitive file" in _text(answer)
++
++
++def test_a_link_to_a_permitted_file_still_reads(tmp_path):
++    real = tmp_path / "real.txt"
++    real.write_text("x", encoding="utf-8")
++    link = tmp_path / "link.txt"
++    link.symlink_to(real)
++    answer = read_answer(link, None, recheck=lambda p: None)
++    assert "isError" not in answer and _text(answer) == "x"
++
++
++def test_open_verified_closes_the_descriptor_when_refused(tmp_path):
++    target = tmp_path / "f.txt"
++    target.write_text("y", encoding="utf-8")
++    before = len(os.listdir("/proc/self/fd"))
++    with pytest.raises(OpenRefused):
++        open_verified(target, lambda p: "no")
++    assert len(os.listdir("/proc/self/fd")) == before
+diff --git a/tests/test_test_run_isolated_from_live_bridge_267.py b/tests/test_test_run_isolated_from_live_bridge_267.py
+new file mode 100644
+index 00000000..3a6517fd
+--- /dev/null
++++ b/tests/test_test_run_isolated_from_live_bridge_267.py
+@@ -0,0 +1,33 @@
++"""The suite must not reach the token of the bridge running on this machine (#267, #209).
++
++Before the fix a test that rotated the token, or wrote state without naming a path, used the
++developer's own agent home, so the bridge running there was logged out mid-run.
++"""
++from __future__ import annotations
++
++import os
++from pathlib import Path
++
++from arena import home
++
++
++def _real_default_home() -> Path:
++    # What agent_home() picks with no environment at all: the developer's home, not this run's.
++    return Path.home() / "arena-bridge"
++
++
++def test_agent_home_is_private_to_this_run():
++    assert Path(os.environ["ARENA_AGENT_HOME"]).resolve() != _real_default_home().resolve()
++    assert Path(home.agent_home()).resolve() != _real_default_home().resolve()
++
++
++def test_token_path_is_inside_the_private_home():
++    token = Path(home.token_path()).resolve()
++    private = Path(os.environ["ARENA_AGENT_HOME"]).resolve()
++    assert private in token.parents
++    assert token != (_real_default_home() / "token.txt").resolve()
++
++
++def test_private_home_exists_for_the_run():
++    # The directory is removed at exit by atexit; it exists while the run uses it.
++    assert Path(os.environ["ARENA_AGENT_HOME"]).is_dir()
+-- 
+2.39.5
+
+
+From 11a3a4125b7716f2514d2efdf150815be710c96b Mon Sep 17 00:00:00 2001
+From: banan2114 <89393349+banan2114@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 19:57:56 +0000
+Subject: [PATCH 4/4] test: custom.create of exec.echo is safe after #765 rated
+ it (was unrated -> medium)
+
+Co-authored-by: arena-ai-coding-agent[bot] <298482267+arena-ai-coding-agent[bot]@users.noreply.github.com>
+---
+ tests/test_custom_tools.py | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/tests/test_custom_tools.py b/tests/test_custom_tools.py
+index 0511395a..354039cd 100644
+--- a/tests/test_custom_tools.py
++++ b/tests/test_custom_tools.py
+@@ -76,8 +76,8 @@ def test_create_persists_and_lists(home):
+     )
+     assert res["ok"], res
+     assert res["tool"]["name"] == "custom.echoish"
+-    # exec.echo is safe-ish (not in any bucket -> unknown -> medium)
+-    assert res["tool"]["risk"] == "medium"
++    # exec.echo only returns its text: rated safe by the #765 table (it used to be unrated -> medium)
++    assert res["tool"]["risk"] == "safe"
+     names = [t["name"] for t in ct.list_tools()]
+     assert "custom.echoish" in names
+     # persisted on disk
+-- 
+2.39.5
+

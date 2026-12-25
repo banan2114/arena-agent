@@ -1,0 +1,255 @@
+From 7312805e584caa55ef65e6734452fc60c2255b32 Mon Sep 17 00:00:00 2001
+From: banan2114 <89393349+banan2114@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 19:13:38 +0000
+Subject: [PATCH] Close #800 #801 #803 #704 #878 (each checked in code first)
+
+#800: a refused net.http / sudo.run / admin.run / secrets.get was wrapped as
+text without isError, so MCP clients saw success. A refusal stays an error result.
+
+#801: sudo.run and admin.run (arbitrary command) are critical, secrets.get is
+high; they were rated low.
+
+#803: a non-zero exit from exec.exec in /v1/extension/execute is a failed call;
+ok came from a parsed.ok that exec.exec never sets.
+
+#704: a tools/call without a required argument (from the tool's inputSchema) is
+refused before the handler runs instead of being run with a default.
+
+#878: the 'autonomy' sensitive entry matched the bridge's own arena/autonomy/
+sources. Inside the bridge's source tree it no longer matches; the agent's own
+posture file stays sensitive wherever it is.
+
+Co-authored-by: arena-ai-coding-agent[bot] <298482267+arena-ai-coding-agent[bot]@users.noreply.github.com>
+---
+ arena/extension_bridge/runtime.py     |  5 +++-
+ arena/files/sandbox.py                | 26 +++++++++++++++++
+ arena/mcp/tool_net.py                 | 20 +++++++++----
+ arena/mcp/tools.py                    | 16 +++++++++++
+ arena/observability/audit_enhanced.py |  3 ++
+ tests/test_issue_batch_800_801_878.py | 41 +++++++++++++++++++++++++++
+ tests/test_mcp_tool_audit_764.py      |  4 ++-
+ 7 files changed, 108 insertions(+), 7 deletions(-)
+ create mode 100644 tests/test_issue_batch_800_801_878.py
+
+diff --git a/arena/extension_bridge/runtime.py b/arena/extension_bridge/runtime.py
+index 3078ba85..8ad6c504 100644
+--- a/arena/extension_bridge/runtime.py
++++ b/arena/extension_bridge/runtime.py
+@@ -147,7 +147,10 @@ def make_extension_bridge_runtime(ctx: ExtensionBridgeRuntimeContext) -> Extensi
+             parsed = result.get("parsed") if (isinstance(result, dict) and isinstance(result.get("parsed"), dict)) else {}
+             raw_err = raw.get("isError", False) if isinstance(raw, dict) else False
+             parsed_ok = parsed.get("ok") if isinstance(parsed, dict) else True
+-            ok = not bool(raw_err) and (parsed_ok is not False)
++            # #803: exec.exec answers its exit code, not an ok flag; a non-zero exit is a failed call.
++            exit_code = parsed.get("exit") if isinstance(parsed, dict) else None
++            exit_failed = isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
++            ok = not bool(raw_err) and (parsed_ok is not False) and not exit_failed
+             executed.append({
+                 "id": call.get("id"), "tool": call.get("tool"), "ok": ok, "risk": call.get("risk"), "result": result,
+             })
+diff --git a/arena/files/sandbox.py b/arena/files/sandbox.py
+index 1840fc36..ec61a15f 100644
+--- a/arena/files/sandbox.py
++++ b/arena/files/sandbox.py
+@@ -343,6 +343,25 @@ def _execution_on_write_error(target_path: Path, home: Path, *,
+     return None
+ 
+ 
++# The package that holds the bridge's own code (arena/). Its autonomy/ subpackage is source.
++_BRIDGE_SOURCE_ROOT = Path(__file__).resolve().parents[1]
++
++
++def _is_under_dir(target_path: Path, directory: Path) -> bool:
++    try:
++        target_path.resolve().relative_to(directory.resolve())
++        return True
++    except (ValueError, OSError):
++        return False
++
++
++def _is_under_agent_autonomy(target_path: Path) -> bool:
++    """True when the path is inside the agent's own ``autonomy`` state directory."""
++    from arena.home import agent_home
++
++    return _is_under_dir(target_path, agent_home() / "autonomy")
++
++
+ def _path_hits_sensitive_prefix(target_path: Path, home: Path) -> str | None:
+     """Return the offending prefix when ``target_path`` lives
+     inside one of the sensitive directory prefixes, or ``None``
+@@ -364,6 +383,9 @@ def _path_hits_sensitive_prefix(target_path: Path, home: Path) -> str | None:
+     Returns the human-readable prefix name so the caller can
+     include it in the error message.
+     """
++    # The agent's own posture file is sensitive wherever the base is (#878).
++    if _is_under_agent_autonomy(target_path):
++        return "autonomy"
+     try:
+         rel = target_path.resolve().relative_to(home.resolve())
+     except ValueError:
+@@ -375,6 +397,10 @@ def _path_hits_sensitive_prefix(target_path: Path, home: Path) -> str | None:
+         return None
+     for prefix in SENSITIVE_DIR_PREFIXES:
+         segs = prefix.casefold().split("/")
++        if prefix == "autonomy" and _is_under_dir(target_path, _BRIDGE_SOURCE_ROOT):
++            # #878: the bridge's own sources (arena/autonomy/...) are code, not the
++            # operator's posture. Elsewhere the segment keeps its usual meaning.
++            continue
+         # Single-segment prefix: match anywhere in the path.
+         if len(segs) == 1:
+             if segs[0] in parts:
+diff --git a/arena/mcp/tool_net.py b/arena/mcp/tool_net.py
+index 27ced5f4..e3aaa47a 100644
+--- a/arena/mcp/tool_net.py
++++ b/arena/mcp/tool_net.py
+@@ -398,17 +398,27 @@ def _ps_quote(s: str) -> str:
+     return "'" + s.replace("'", "''") + "'"
+ 
+ 
++def _as_answer(payload: dict[str, Any]) -> dict[str, Any]:
++    """A refusal is already an error result (isError set); anything else is JSON text.
++
++    Wrapping a refusal as text hid the error from MCP clients that look at isError (#800).
++    """
++    if payload.get("isError"):
++        return payload
++    return text_content(json.dumps(payload, ensure_ascii=False))
++
++
+ def handle_net_tool(name: str, args: dict[str, Any], *, ctx, run_sd) -> dict[str, Any] | None:
+     if name == "net.http":
+-        return text_content(json.dumps(_handle_net_http(args), ensure_ascii=False))
++        return _as_answer(_handle_net_http(args))
+     if name == "secrets.get":
+-        return text_content(json.dumps(_handle_secrets_get(args), ensure_ascii=False))
++        return _as_answer(_handle_secrets_get(args))
+     if name == "secrets.list":
+-        return text_content(json.dumps(_handle_secrets_list(args), ensure_ascii=False))
++        return _as_answer(_handle_secrets_list(args))
+     if name == "sudo.run":
+-        return text_content(json.dumps(_handle_sudo_run(args, ctx=ctx, run_sd=run_sd), ensure_ascii=False))
++        return _as_answer(_handle_sudo_run(args, ctx=ctx, run_sd=run_sd))
+     if name == "admin.run":
+-        return text_content(json.dumps(_handle_admin_run(args, ctx=ctx), ensure_ascii=False))
++        return _as_answer(_handle_admin_run(args, ctx=ctx))
+     return None
+ 
+ 
+diff --git a/arena/mcp/tools.py b/arena/mcp/tools.py
+index 1e897b36..c97119db 100644
+--- a/arena/mcp/tools.py
++++ b/arena/mcp/tools.py
+@@ -138,6 +138,17 @@ _ARG_SYNONYMS: tuple[frozenset[str], ...] = (
+ )
+ 
+ 
++def _missing_required_args(name: str, args: dict) -> list[str]:
++    """Names the tool's inputSchema requires that the call does not carry (#704)."""
++    if not isinstance(args, dict):
++        return []
++    for tool in MCP_TOOLS:
++        if tool.get("name") == name:
++            required = (tool.get("inputSchema") or {}).get("required") or []
++            return [key for key in required if key not in args]
++    return []
++
++
+ def _accept_synonyms(tool: str, args: dict) -> dict:
+     """Let a caller name an argument any of the ways the surface names it."""
+     if not isinstance(args, dict) or not args:
+@@ -237,6 +248,11 @@ def make_mcp_tool_runtime(ctx: McpToolContext) -> McpToolRuntime:
+         """Return the result and, when the dispatcher itself refused the call, what the audit record says."""
+         try:
+             args = _accept_synonyms(name, args)
++            # #704: a call without a required argument is refused, not run with a default
++            # (`fs.write {path, data}` used to truncate the file, #680).
++            missing = _missing_required_args(name, args)
++            if missing:
++                return _refusal(f"ERROR: missing required argument(s) for {name}: {', '.join(missing)}")
+             # v4.97.0: full agent stop (kill-switch). Read-only tools still
+             # pass so the agent can explain itself; anything that can act on
+             # the machine is refused while the halt flag is set. This is the
+diff --git a/arena/observability/audit_enhanced.py b/arena/observability/audit_enhanced.py
+index af7211d1..7519c778 100644
+--- a/arena/observability/audit_enhanced.py
++++ b/arena/observability/audit_enhanced.py
+@@ -80,11 +80,14 @@ _HIGH_RISK_TOOLS = frozenset({
+     "service.restart", "service.stop",
+     "tunnels.start", "tunnels.stop",
+     "git.push",
++    "secrets.get",
+ })
+ 
+ _CRITICAL_RISK_TOOLS = frozenset({
+     "admin.update.apply",
+     "control.halt",
++    # #801: arbitrary command as root / as the operator; rated low before.
++    "sudo.run", "admin.run",
+ })
+ 
+ _MEDIUM_RISK_PREFIXES = [
+diff --git a/tests/test_issue_batch_800_801_878.py b/tests/test_issue_batch_800_801_878.py
+new file mode 100644
+index 00000000..791df3d9
+--- /dev/null
++++ b/tests/test_issue_batch_800_801_878.py
+@@ -0,0 +1,41 @@
++"""Regression tests for IvanSkainet/arena-agent issues #800, #801, #878 (checked in code)."""
++from __future__ import annotations
++
++from arena.files import sandbox
++from arena.mcp import tool_net
++from arena.observability.audit_enhanced import score_risk
++
++
++def test_800_refused_net_http_is_an_error_result():
++    result = tool_net.handle_net_tool("net.http", {"url": "http://127.0.0.1:9/"}, ctx=None, run_sd=None)
++    assert result is not None and result.get("isError") is True
++
++
++def test_801_privileged_runners_are_rated():
++    assert score_risk("sudo.run") == "critical"
++    assert score_risk("admin.run") == "critical"
++    assert score_risk("secrets.get") == "high"
++    assert score_risk("exec.exec") == "high"
++
++
++def test_878_bridge_source_autonomy_is_not_sensitive(tmp_path):
++    # The bridge's own arena/autonomy/ sources are code, not the operator's posture.
++    own_source = sandbox._BRIDGE_SOURCE_ROOT / "autonomy" / "posture.py"
++    assert sandbox._path_hits_sensitive_prefix(own_source, tmp_path) is None
++
++
++def test_878_the_agent_posture_file_stays_sensitive(tmp_path, monkeypatch):
++    agent = tmp_path / "agent"
++    monkeypatch.setenv("ARENA_AGENT_HOME", str(agent))
++    (agent / "autonomy").mkdir(parents=True)
++    posture = agent / "autonomy" / "posture.json"
++    posture.write_text("{}")
++    assert sandbox._path_hits_sensitive_prefix(posture, tmp_path / "home") == "autonomy"
++
++
++def test_704_call_without_a_required_argument_is_refused():
++    from arena.mcp import tools as mcp_tools
++
++    assert mcp_tools._missing_required_args("fs.write", {"path": "x", "data": "y"}) == ["content"]
++    assert mcp_tools._missing_required_args("fs.write", {"path": "x", "content": "y"}) == []
++    assert mcp_tools._missing_required_args("no.such.tool", {}) == []
+diff --git a/tests/test_mcp_tool_audit_764.py b/tests/test_mcp_tool_audit_764.py
+index c018af1b..a30e22e4 100644
+--- a/tests/test_mcp_tool_audit_764.py
++++ b/tests/test_mcp_tool_audit_764.py
+@@ -373,7 +373,9 @@ def test_a_tool_that_reports_its_own_failure_is_audited_as_failed_without_its_ou
+ def _wrapping_dispatch(inner_tool: str, inner_text: str, hand_back):
+     def dispatch(name, _args, *, ctx):
+         if name == "custom.wrapper":
+-            return hand_back(ctx.call_tool(inner_tool, {}))
++            # A valid call: fs.read requires `path` (#704 refuses calls without it).
++            # A valid call for the tools these tests wrap: fs.read needs `path`, exec.exec needs `cmd` (#704).
++            return hand_back(ctx.call_tool(inner_tool, {"path": "probe.txt", "cmd": "exit 3"}))
+         return None
+ 
+     def inner(name, _args, **_kw):
+-- 
+2.39.5
+

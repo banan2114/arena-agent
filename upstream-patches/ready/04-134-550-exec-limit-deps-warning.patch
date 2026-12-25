@@ -1,0 +1,143 @@
+From 5a449541bdc6b9cbc04f1191861f8719bcccdd5f Mon Sep 17 00:00:00 2001
+From: banan2114 <89393349+banan2114@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 19:03:24 +0000
+Subject: [PATCH] Default /v1/exec limit and startup dependency-floor warning
+ (#134 #550)
+
+#134: /v1/exec now has a default per-endpoint limit of 120 runs a minute.
+The effective limit is min(default, endpoint), so this only tightens.
+
+#550: at startup the bridge warns for each installed package below the floor
+declared in requirements.txt (or missing). It only reports; nothing is installed.
+
+Co-authored-by: arena-ai-coding-agent[bot] <298482267+arena-ai-coding-agent[bot]@users.noreply.github.com>
+---
+ arena/cli.py                 |  7 +++++++
+ arena/deps_floor.py          | 39 ++++++++++++++++++++++++++++++++++++
+ arena/rate_limit.py          |  5 ++++-
+ tests/test_deps_floor_550.py | 33 ++++++++++++++++++++++++++++++
+ 4 files changed, 83 insertions(+), 1 deletion(-)
+ create mode 100644 arena/deps_floor.py
+ create mode 100644 tests/test_deps_floor_550.py
+
+diff --git a/arena/cli.py b/arena/cli.py
+index f750f805..4e4c0212 100644
+--- a/arena/cli.py
++++ b/arena/cli.py
+@@ -212,6 +212,13 @@ def _serve_runtime(args: argparse.Namespace, ctx: CliContext) -> None:
+     _join_zerotier(ctx)
+ 
+     ctx.log_info("Arena Unified Bridge v%s on http://%s:%s", ctx.version, args.bind, args.port)
++    try:
++        from arena.deps_floor import below_floor
++
++        for problem in below_floor():
++            ctx.log_warning("[deps] %s -- run pip install -r requirements.txt", problem)
++    except Exception as exc:  # the check must never stop the bridge from starting
++        ctx.log_info("[deps] floor check skipped: %s", exc)
+     ctx.log_info("profile=%s root=%s audit=%s max_concurrent=%s", args.profile, root, ctx.audit_path, args.max_concurrent)
+     ctx.log_info("All services multiplexed on single port: bridge, MCP, SSE, WS, gateway, dashboard, task-runner")
+     ctx.log_info("Stop with Ctrl+C.")
+diff --git a/arena/deps_floor.py b/arena/deps_floor.py
+new file mode 100644
+index 00000000..7eb02858
+--- /dev/null
++++ b/arena/deps_floor.py
+@@ -0,0 +1,39 @@
++"""Warn at startup when an installed dependency is below the floor requirements.txt declares (#550).
++
++A self-update swaps the bridge code but does not install new dependencies, so the
++interpreter can keep an older package than the code now requires. This only reports
++it; nothing is installed or changed.
++"""
++from __future__ import annotations
++
++from importlib import metadata
++from pathlib import Path
++
++from packaging.requirements import InvalidRequirement, Requirement
++
++_REQUIREMENTS = Path(__file__).resolve().parents[1] / "requirements.txt"
++
++
++def below_floor(requirements_file: Path = _REQUIREMENTS) -> list[str]:
++    """Human-readable lines for each declared requirement whose installed version does not satisfy it."""
++    try:
++        lines = requirements_file.read_text(encoding="utf-8").splitlines()
++    except OSError:
++        return []
++    problems: list[str] = []
++    for raw in lines:
++        line = raw.split("#", 1)[0].strip()
++        if not line or line.startswith("-"):
++            continue
++        try:
++            req = Requirement(line)
++        except InvalidRequirement:
++            continue
++        try:
++            installed = metadata.version(req.name)
++        except metadata.PackageNotFoundError:
++            problems.append(f"{req.name} is not installed (required {req.specifier})")
++            continue
++        if req.specifier and not req.specifier.contains(installed, prereleases=True):
++            problems.append(f"{req.name} {installed} is below the required {req.specifier}")
++    return problems
+diff --git a/arena/rate_limit.py b/arena/rate_limit.py
+index 06e55815..9ef52330 100644
+--- a/arena/rate_limit.py
++++ b/arena/rate_limit.py
+@@ -18,7 +18,10 @@ _rl_v2_config: dict[str, Any] = {
+     "enabled": True,
+     "default_limit": 300,
+     "per_user_limits": {},
+-    "per_endpoint_limits": {},
++    # #134: /v1/exec had no limit of its own. Effective limit = min(default, endpoint),
++    # so this only tightens: 120 runs a minute (2 per second) is far above normal agent
++    # use and stops a flood of exec calls. Change it with update_rate_limit_config.
++    "per_endpoint_limits": {"/v1/exec": 120},
+     "window_seconds": 60,
+ }
+ _rl_v2_store: dict[str, dict[str, list[float]]] = {}
+diff --git a/tests/test_deps_floor_550.py b/tests/test_deps_floor_550.py
+new file mode 100644
+index 00000000..3cc9720d
+--- /dev/null
++++ b/tests/test_deps_floor_550.py
+@@ -0,0 +1,33 @@
++"""#550: startup reports installed packages that are below requirements.txt floors; it never installs."""
++from __future__ import annotations
++
++from arena.deps_floor import below_floor
++
++
++def test_reports_package_below_floor(tmp_path):
++    req = tmp_path / "requirements.txt"
++    req.write_text("# comment\npytest>=999.0\n", encoding="utf-8")
++    problems = below_floor(req)
++    assert len(problems) == 1 and problems[0].startswith("pytest ")
++    assert "below the required" in problems[0]
++
++
++def test_satisfied_floor_is_silent(tmp_path):
++    req = tmp_path / "requirements.txt"
++    req.write_text("pytest>=0.1\n", encoding="utf-8")
++    assert below_floor(req) == []
++
++
++def test_missing_package_is_reported(tmp_path):
++    req = tmp_path / "requirements.txt"
++    req.write_text("no-such-package-xyz>=1\n", encoding="utf-8")
++    assert below_floor(req) == ["no-such-package-xyz is not installed (required >=1)"]
++
++
++def test_missing_file_is_silent(tmp_path):
++    assert below_floor(tmp_path / "absent.txt") == []
++
++
++def test_exec_endpoint_has_a_default_limit():
++    from arena import rate_limit
++    assert rate_limit._rl_v2_config["per_endpoint_limits"]["/v1/exec"] == 120
+-- 
+2.39.5
+

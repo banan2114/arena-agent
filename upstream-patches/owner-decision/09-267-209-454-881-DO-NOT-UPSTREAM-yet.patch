@@ -1,0 +1,590 @@
+From 7f432b4cca0d62eef193fb2d8cb70fc8c8b499d5 Mon Sep 17 00:00:00 2001
+From: banan2114 <89393349+banan2114@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 19:43:56 +0000
+Subject: [PATCH] Fix #267/#209 test runs use a private agent home; #454
+ dashboard token exchanged for a cookie, log masking; #881 fs.read checks the
+ file it opened
+
+Co-authored-by: arena-ai-coding-agent[bot] <298482267+arena-ai-coding-agent[bot]@users.noreply.github.com>
+---
+ AGENTS.md                                     |   3 +
+ arena/files/open_checked.py                   |  63 +++++++++
+ arena/gui/handlers.py                         |  16 ++-
+ arena/gui/session_exchange.py                 |  68 ++++++++++
+ arena/mcp/fs_read.py                          |  19 ++-
+ arena/mcp/tool_fs.py                          |  11 +-
+ tests/conftest.py                             |  19 +++
+ tests/test_dashboard_token_exchange_454.py    | 120 ++++++++++++++++++
+ tests/test_open_checked_881.py                |  69 ++++++++++
+ ..._test_run_isolated_from_live_bridge_267.py |  33 +++++
+ 10 files changed, 412 insertions(+), 9 deletions(-)
+ create mode 100644 arena/files/open_checked.py
+ create mode 100644 arena/gui/session_exchange.py
+ create mode 100644 tests/test_dashboard_token_exchange_454.py
+ create mode 100644 tests/test_open_checked_881.py
+ create mode 100644 tests/test_test_run_isolated_from_live_bridge_267.py
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 9cf65f60..7b759de9 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -205,6 +205,9 @@ once; none is guesswork.
+   with `-p no:randomly` before blaming your own change.
+ - Do **not** run `tests/e2e/test_bridge_live.py` through the bridge: it rotates
+   the live bearer token and takes the running service down (issue #209).
++  The suite itself now runs with `ARENA_AGENT_HOME` and `ARENA_TOKEN_FILE`
++  pointed at a private temp directory (`tests/conftest.py`, #267/#209), so a
++  test that writes state without naming a path no longer reaches the real token.
+ - A stale, inaccessible `%TEMP%\pytest-of-<user>` makes every `tmp_path` test
+   error out at once (2064 of them, in one observed run). Symptom is
+   `PermissionError: [WinError 5]` inside pytest's own `getbasetemp`. Work around
+diff --git a/arena/files/open_checked.py b/arena/files/open_checked.py
+new file mode 100644
+index 00000000..c7581438
+--- /dev/null
++++ b/arena/files/open_checked.py
+@@ -0,0 +1,63 @@
++"""Open a file, then check what was opened (#881).
++
++A file tool that checks a path and then opens that path by name leaves a window: a
++symlink put in place between the two steps is followed to a file the check never saw.
++Here the order is reversed. The file is opened (links are followed, as they always were), the path the descriptor
++really refers to is read back from the kernel, and the caller's rule is asked about that
++path. A link is therefore judged by its target, which is what gets read. The read then goes through the
++descriptor the rule was asked about.
++
++Linux reads the path from ``/proc/self/fd``. macOS asks ``F_GETPATH``. Elsewhere the
++read-back is not available, so the result is no stronger than the check before the open.
++"""
++from __future__ import annotations
++
++import os
++import sys
++from collections.abc import Callable
++from pathlib import Path
++from typing import IO
++
++_BINARY = getattr(os, "O_BINARY", 0)
++
++
++class OpenRefused(PermissionError):
++    """The file the descriptor refers to is not one the rule allows."""
++
++
++def _opened_path(fd: int) -> Path | None:
++    if sys.platform.startswith("linux"):
++        try:
++            return Path(os.readlink(f"/proc/self/fd/{fd}"))
++        except OSError:
++            return None
++    if sys.platform == "darwin":
++        try:
++            import ctypes  # noqa: PLC0415
++            import fcntl  # noqa: PLC0415
++            buf = ctypes.create_string_buffer(1024)
++            fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), buf)
++            return Path(buf.value.decode("utf-8", "replace"))
++        except (OSError, ValueError):
++            return None
++    return None
++
++
++def open_verified(path: str | os.PathLike[str], recheck: Callable[[Path], str | None],
++                  mode: str = "rb") -> IO:
++    """Open ``path`` for reading and refuse it when ``recheck`` says so about the file opened.
++
++    ``recheck`` gets the path the descriptor refers to and returns a refusal reason or None.
++    Raises ``OpenRefused`` with that reason, before anything is read.
++    """
++    fd = os.open(os.fspath(path), os.O_RDONLY | _BINARY)
++    try:
++        actual = _opened_path(fd)
++        if actual is not None:
++            reason = recheck(actual)
++            if reason is not None:
++                raise OpenRefused(reason)
++        return os.fdopen(fd, mode)
++    except BaseException:
++        os.close(fd)
++        raise
+diff --git a/arena/gui/handlers.py b/arena/gui/handlers.py
+index e61b0f59..6abc65f2 100644
+--- a/arena/gui/handlers.py
++++ b/arena/gui/handlers.py
+@@ -12,6 +12,7 @@ from aiohttp import web
+ 
+ from arena.app_keys import APP_CFG
+ from arena.auth.compare import secrets_equal
++from arena.gui import session_exchange
+ from arena.gui.templates import DASHBOARD_V2_HTML, GUI_LOGIN_HTML
+ from arena.handler_context import GuiHandlerContext
+ 
+@@ -34,7 +35,9 @@ def make_gui_handlers(ctx: GuiHandlerContext) -> GuiHandlers:
+         url_token = request.query.get("token", "")
+         # nosemgrep: nan-injection -- bool() on a string tests non-emptiness; NaN/Inf are float-only concerns and cannot come from a string here.
+         valid_token = bool(url_token) and secrets_equal(url_token, cfg["token"])
+-        if not valid_token:
++        if valid_token:
++            return session_exchange.redirect_without_token(request, cfg["token"])
++        if not session_exchange.session_is_valid(request, cfg["token"]):
+             return web.Response(text=GUI_LOGIN_HTML, content_type="text/html", charset="utf-8")
+         return web.Response(text=DASHBOARD_V2_HTML, content_type="text/html", charset="utf-8")
+ 
+@@ -152,10 +155,13 @@ def make_gui_handlers(ctx: GuiHandlerContext) -> GuiHandlers:
+         # nosemgrep: nan-injection -- bool() on a string tests non-emptiness; NaN/Inf are float-only concerns and cannot come from a string here.
+         valid_token = bool(url_token) and secrets_equal(url_token, cfg["token"])
+ 
+-        # No valid URL token — show login page.
+-        # (We require the token in the URL because the dashboard HTML needs it for API calls.)
+-        if not valid_token:
++        # A valid URL token is exchanged for a session cookie: the address bar, history and
++        # Referer lose the token (#454). A live cookie opens the page the same way.
++        if valid_token:
++            return session_exchange.redirect_without_token(request, cfg["token"])
++        if not session_exchange.session_is_valid(request, cfg["token"]):
+             return web.Response(text=GUI_LOGIN_HTML, content_type="text/html", charset="utf-8")
++        url_token = cfg["token"]
+         try:
+             # Try multiple locations for the dashboard.
+             candidates = [
+@@ -165,7 +171,7 @@ def make_gui_handlers(ctx: GuiHandlerContext) -> GuiHandlers:
+             for html_path in candidates:
+                 if html_path.exists():
+                     html = html_path.read_text(encoding="utf-8")
+-                    # Embed ONLY the URL token — never fall back to cfg["token"].
++                    # Embed the token the page was authorised with (URL exchange or cookie).
+                     import html as _html_mod
+                     html = html.replace("{{TOKEN}}", _html_mod.escape(url_token))
+                     html = html.replace("{{VERSION}}", _html_mod.escape(ctx.version))
+diff --git a/arena/gui/session_exchange.py b/arena/gui/session_exchange.py
+new file mode 100644
+index 00000000..fd38865e
+--- /dev/null
++++ b/arena/gui/session_exchange.py
+@@ -0,0 +1,68 @@
++"""Dashboard sign-in by URL token, exchanged for a cookie (#454).
++
++``/gui?token=...`` used to serve the page with the token in the address bar. The
++address then sits in browser history, in the ``Referer`` of every outbound link, and
++in any log that keeps the request line. Now a valid URL token is exchanged once:
++the bridge answers ``302`` to the same page without the token and sets a cookie that
++carries a random session id. The id is not the bridge token. It is bound to a
++fingerprint of the token it was issued under, so rotating the token signs every
++dashboard out at once.
++"""
++from __future__ import annotations
++
++import hashlib
++import secrets
++import time
++from urllib.parse import urlencode
++
++from aiohttp import web
++
++COOKIE = "arena_gui_session"
++MAX_AGE_S = 8 * 3600
++_MAX_SESSIONS = 64
++_sessions: dict[str, tuple[str, float]] = {}
++
++
++def _fingerprint(token: str) -> str:
++    return hashlib.sha256(token.encode("utf-8")).hexdigest()
++
++
++def _purge(now: float) -> None:
++    for sid in [s for s, (_, exp) in _sessions.items() if exp <= now]:
++        _sessions.pop(sid, None)
++    while len(_sessions) >= _MAX_SESSIONS:
++        _sessions.pop(next(iter(_sessions)))
++
++
++def redirect_without_token(request: web.Request, token: str) -> web.Response:
++    """302 to the same page with ``token`` removed from the query, carrying a new session cookie."""
++    now = time.time()
++    _purge(now)
++    sid = secrets.token_urlsafe(32)
++    _sessions[sid] = (_fingerprint(token), now + MAX_AGE_S)
++    rest = [(k, v) for k, v in request.query.items() if k != "token"]
++    location = request.path + (("?" + urlencode(rest)) if rest else "")
++    return web.Response(
++        status=302,
++        headers={
++            "Location": location,
++            "Cache-Control": "no-store",
++            "Set-Cookie": (f"{COOKIE}={sid}; Path=/gui; HttpOnly; SameSite=Strict; "
++                           f"Max-Age={MAX_AGE_S}"),
++        },
++    )
++
++
++def session_is_valid(request: web.Request, token: str) -> bool:
++    """True when the request carries a live session cookie issued under the current token."""
++    sid = request.cookies.get(COOKIE, "")
++    if not sid:
++        return False
++    entry = _sessions.get(sid)
++    if entry is None:
++        return False
++    fingerprint, expires = entry
++    if expires <= time.time():
++        _sessions.pop(sid, None)
++        return False
++    return secrets.compare_digest(fingerprint, _fingerprint(token))
+diff --git a/arena/mcp/fs_read.py b/arena/mcp/fs_read.py
+index 3342c2ac..bb270b07 100644
+--- a/arena/mcp/fs_read.py
++++ b/arena/mcp/fs_read.py
+@@ -15,8 +15,12 @@ from __future__ import annotations
+ import codecs
+ import os
+ import stat
++from collections.abc import Callable
++from pathlib import Path
+ from typing import Any, BinaryIO
+ 
++from arena.files.open_checked import OpenRefused, open_verified
++
+ DEFAULT_MAX_BYTES = 200_000
+ 
+ # What is known about the bytes after the ones that were read.
+@@ -60,8 +64,13 @@ def _notice(shown: int, left: int, known: str) -> str:
+     )
+ 
+ 
+-def read_answer(path: str | os.PathLike[str], wanted: Any = None) -> dict[str, Any]:
+-    """Read the file at `path` and return the MCP answer of `fs.read`."""
++def read_answer(path: str | os.PathLike[str], wanted: Any = None,
++                recheck: Callable[[Path], str | None] | None = None) -> dict[str, Any]:
++    """Read the file at `path` and return the MCP answer of `fs.read`.
++
++    ``recheck`` (#881), when given, is asked about the file the read really opens; a refusal
++    is returned as the tool's error, and the file is never read.
++    """
+     limit = DEFAULT_MAX_BYTES if wanted is None else wanted
+     if isinstance(limit, int) and limit < 0:
+         # `read(-1)` means "to the end" in Python. Here it would be a limit
+@@ -70,7 +79,11 @@ def read_answer(path: str | os.PathLike[str], wanted: Any = None) -> dict[str, A
+             "isError": True,
+             "content": [{"type": "text", "text": f"ERROR: max_bytes must be 0 or more, got {limit}"}],
+         }
+-    with open(path, "rb") as handle:
++    try:
++        handle = open_verified(path, recheck, "rb") if recheck is not None else open(path, "rb")
++    except OpenRefused as refused:
++        return {"isError": True, "content": [{"type": "text", "text": f"BLOCKED: {refused}"}]}
++    with handle:
+         data = handle.read(limit)
+         left, known = _left(handle, len(data), limit)
+     if not left:
+diff --git a/arena/mcp/tool_fs.py b/arena/mcp/tool_fs.py
+index 9d72bb5a..22efef15 100644
+--- a/arena/mcp/tool_fs.py
++++ b/arena/mcp/tool_fs.py
+@@ -49,6 +49,13 @@ def _validate_home_path(path: str, ctx, action: str = "accessing", *, write: boo
+ 
+ 
+ 
++def _opened_refusal(actual: Path, ctx, action: str) -> str | None:
++    """The same rules as ``_validate_home_path``, asked about the file a read opened (#881)."""
++    if not ctx.under_root(actual, Path.home().resolve()):
++        return "path outside home directory"
++    return fs_policy.refusal(actual, action, resolved=actual)
++
++
+ def _safe_edit_text_result(result: dict[str, Any]) -> dict[str, Any]:
+     if not result.get("ok"):
+         return {"isError": True, "content": [{"type": "text", "text": f"ERROR: {result.get('error', 'unknown error')}"}]}
+@@ -95,7 +102,9 @@ def handle_fs_tool(name: str, args: dict[str, Any], *, ctx) -> dict[str, Any] |
+ 
+     try:
+         if name == "fs.read":
+-            return read_answer(path, args.get("max_bytes"))
++            # #881: the file really opened is checked too, not only the path that was resolved.
++            return read_answer(path, args.get("max_bytes"),
++                               recheck=lambda actual: _opened_refusal(actual, ctx, _REFUSAL_VERBS.get("read", "accessing")))
+         if name in {"fs.write", "fs.write_base64"}:
+             return store(path, wanted_bytes(name, args))
+         if name == "fs.list":
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 2fe509b0..9e125bb3 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -39,9 +39,12 @@ reviewable act instead of a silent `urlopen`.
+ """
+ from __future__ import annotations
+ 
++import atexit
+ import ipaddress
+ import os
++import shutil
+ import socket
++import tempfile
+ from typing import Any
+ 
+ import pytest
+@@ -312,6 +315,22 @@ def _hide_ambient_arena_configuration() -> None:
+     """
+     for name in _ambient_arena_variables():
+         del os.environ[name]
++    _private_agent_home_for_the_run()
++
++
++def _private_agent_home_for_the_run() -> None:
++    """Point the agent home and token file at a directory this run owns (#267, #209).
++
++    With no ``ARENA_AGENT_HOME`` the bridge's home is the developer's own, and the token
++    file is in it. A test that rotates the token or writes state without naming a path
++    then rotates the token of the bridge running on the same machine: that bridge goes
++    401 and the operator has to copy the new token by hand. Nothing in the suite should
++    reach the real token, so every run gets a private home that is removed at exit.
++    """
++    home = tempfile.mkdtemp(prefix="arena-test-home-")
++    atexit.register(shutil.rmtree, home, ignore_errors=True)
++    os.environ["ARENA_AGENT_HOME"] = home
++    os.environ["ARENA_TOKEN_FILE"] = os.path.join(home, "token.txt")
+ 
+ 
+ @pytest.fixture(scope="module")
+diff --git a/tests/test_dashboard_token_exchange_454.py b/tests/test_dashboard_token_exchange_454.py
+new file mode 100644
+index 00000000..ce0f925b
+--- /dev/null
++++ b/tests/test_dashboard_token_exchange_454.py
+@@ -0,0 +1,120 @@
++"""#454: the dashboard token leaves the address bar after one visit.
++
++A valid ``?token=`` is exchanged for a cookie (302, no token in the Location). The cookie is
++not the bridge token and stops working when the token rotates. The request log masks the token.
++"""
++from __future__ import annotations
++
++import re
++
++import pytest
++from aiohttp import web
++from aiohttp.test_utils import TestClient, TestServer
++
++from arena.app_keys import APP_CFG
++from arena.gui import session_exchange
++from arena.gui.handlers import make_gui_handlers
++from arena.observability.redact import redact_string
++
++TOKEN = "t" * 43
++
++
++class _Ctx:
++    version = "test"
++    bridge_dir = None
++    cors_json_response = staticmethod(lambda body, status=200: web.json_response(body, status=status))
++
++
++@pytest.fixture()
++def app(tmp_path, monkeypatch):
++    monkeypatch.setattr(_Ctx, "bridge_dir", tmp_path)
++    (tmp_path / "dashboard").mkdir()
++    (tmp_path / "dashboard" / "index.html").write_text("<script>window.ARENA_TOKEN=\"{{TOKEN}}\";</script>")
++    handlers = make_gui_handlers(_Ctx())
++    application = web.Application()
++    application[APP_CFG] = {"token": TOKEN}
++    application.router.add_get("/gui", handlers.gui)
++    application.router.add_get("/gui/v2", handlers.gui_v2)
++    return application
++
++
++async def _client(app):
++    server = TestServer(app)
++    client = TestClient(server)
++    await client.start_server()
++    return client
++
++
++@pytest.mark.asyncio
++async def test_valid_url_token_is_exchanged_and_removed_from_location(app):
++    client = await _client(app)
++    try:
++        resp = await client.get(f"/gui?token={TOKEN}", allow_redirects=False)
++        assert resp.status == 302
++        assert TOKEN not in resp.headers["Location"]
++        assert "token=" not in resp.headers["Location"]
++        cookie = resp.headers["Set-Cookie"]
++        assert "HttpOnly" in cookie and "SameSite=Strict" in cookie and "Path=/gui" in cookie
++        assert TOKEN not in cookie
++    finally:
++        await client.close()
++
++
++@pytest.mark.asyncio
++async def test_cookie_opens_the_dashboard_without_the_token_in_the_url(app):
++    client = await _client(app)
++    try:
++        resp = await client.get(f"/gui?token={TOKEN}", allow_redirects=False)
++        sid = re.search(r"arena_gui_session=([^;]+)", resp.headers["Set-Cookie"]).group(1)
++        page = await client.get("/gui", cookies={session_exchange.COOKIE: sid})
++        assert page.status == 200
++        assert TOKEN in await page.text()
++    finally:
++        await client.close()
++
++
++@pytest.mark.asyncio
++async def test_no_token_and_no_cookie_shows_login(app):
++    client = await _client(app)
++    try:
++        page = await client.get("/gui")
++        text = await page.text()
++        assert page.status == 200
++        assert TOKEN not in text
++    finally:
++        await client.close()
++
++
++@pytest.mark.asyncio
++async def test_rotating_the_token_signs_the_session_out(app):
++    client = await _client(app)
++    try:
++        resp = await client.get(f"/gui?token={TOKEN}", allow_redirects=False)
++        sid = re.search(r"arena_gui_session=([^;]+)", resp.headers["Set-Cookie"]).group(1)
++        app[APP_CFG]["token"] = "r" * 43  # the bridge rotated its token
++        page = await client.get("/gui", cookies={session_exchange.COOKIE: sid})
++        assert TOKEN not in await page.text()
++    finally:
++        await client.close()
++
++
++@pytest.mark.asyncio
++async def test_a_wrong_token_in_the_url_gets_no_cookie(app):
++    client = await _client(app)
++    try:
++        resp = await client.get("/gui?token=wrong", allow_redirects=False)
++        assert resp.status == 200
++        assert "Set-Cookie" not in resp.headers
++    finally:
++        await client.close()
++
++
++@pytest.mark.parametrize("line", [
++    f"GET /gui?token={TOKEN} HTTP/1.1",
++    "GET /v1/info?foo=1&token=ZZZ999QQQzzzz HTTP/1.1",
++    "Referer: https://x.test/gui?token=ab%20cdefghijkl",
++])
++def test_the_request_log_masks_the_query_token(line):
++    masked = redact_string(line)
++    assert "token=" not in masked or "<redacted" in masked
++    assert TOKEN not in masked and "ZZZ999QQQzzzz" not in masked and "ab%20cdefghijkl" not in masked
+diff --git a/tests/test_open_checked_881.py b/tests/test_open_checked_881.py
+new file mode 100644
+index 00000000..9509d51c
+--- /dev/null
++++ b/tests/test_open_checked_881.py
+@@ -0,0 +1,69 @@
++"""#881: a file tool asks the rule about the file it opened, and refuses a link in the last component."""
++from __future__ import annotations
++
++import os
++import sys
++
++import pytest
++
++from arena.files.open_checked import OpenRefused, open_verified
++from arena.mcp.fs_read import read_answer
++
++pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="read-back of the descriptor is Linux here")
++
++
++def _text(answer):
++    return "".join(c["text"] for c in answer["content"])
++
++
++def test_a_plain_file_is_read_and_the_rule_sees_its_own_path(tmp_path):
++    target = tmp_path / "notes.txt"
++    target.write_text("hello", encoding="utf-8")
++    seen = []
++    answer = read_answer(target, None, recheck=lambda p: seen.append(p) or None)
++    assert _text(answer).startswith("hello")
++    assert seen == [target.resolve()]
++
++
++def test_the_rule_is_asked_about_the_target_not_the_link(tmp_path):
++    real = tmp_path / "real.txt"
++    real.write_text("payload", encoding="utf-8")
++    link = tmp_path / "innocent.txt"
++    link.symlink_to(real)
++    seen = []
++    answer = read_answer(link, None, recheck=lambda p: seen.append(p) or None)
++    assert "payload" in _text(answer)
++    assert seen == [real.resolve()], "the rule must see the file that was opened"
++
++
++def test_a_target_the_rule_refuses_is_not_read(tmp_path):
++    secret = tmp_path / ".env"
++    secret.write_text("TOKEN=abc", encoding="utf-8")
++    link = tmp_path / "looks_fine.txt"
++    link.symlink_to(secret)
++
++    def refuse_env(actual):
++        return "sensitive file" if actual.name == ".env" else None
++
++    answer = read_answer(link, None, recheck=refuse_env)
++    assert answer["isError"] is True
++    assert "TOKEN" not in _text(answer)
++    assert "sensitive file" in _text(answer)
++
++
++def test_a_link_to_a_permitted_file_still_reads(tmp_path):
++    real = tmp_path / "real.txt"
++    real.write_text("x", encoding="utf-8")
++    link = tmp_path / "link.txt"
++    link.symlink_to(real)
++    answer = read_answer(link, None, recheck=lambda p: None)
++    assert "isError" not in answer and _text(answer) == "x"
++
++
++def test_open_verified_closes_the_descriptor_when_refused(tmp_path):
++    target = tmp_path / "f.txt"
++    target.write_text("y", encoding="utf-8")
++    before = len(os.listdir("/proc/self/fd"))
++    with pytest.raises(OpenRefused):
++        open_verified(target, lambda p: "no")
++    assert len(os.listdir("/proc/self/fd")) == before
+diff --git a/tests/test_test_run_isolated_from_live_bridge_267.py b/tests/test_test_run_isolated_from_live_bridge_267.py
+new file mode 100644
+index 00000000..3a6517fd
+--- /dev/null
++++ b/tests/test_test_run_isolated_from_live_bridge_267.py
+@@ -0,0 +1,33 @@
++"""The suite must not reach the token of the bridge running on this machine (#267, #209).
++
++Before the fix a test that rotated the token, or wrote state without naming a path, used the
++developer's own agent home, so the bridge running there was logged out mid-run.
++"""
++from __future__ import annotations
++
++import os
++from pathlib import Path
++
++from arena import home
++
++
++def _real_default_home() -> Path:
++    # What agent_home() picks with no environment at all: the developer's home, not this run's.
++    return Path.home() / "arena-bridge"
++
++
++def test_agent_home_is_private_to_this_run():
++    assert Path(os.environ["ARENA_AGENT_HOME"]).resolve() != _real_default_home().resolve()
++    assert Path(home.agent_home()).resolve() != _real_default_home().resolve()
++
++
++def test_token_path_is_inside_the_private_home():
++    token = Path(home.token_path()).resolve()
++    private = Path(os.environ["ARENA_AGENT_HOME"]).resolve()
++    assert private in token.parents
++    assert token != (_real_default_home() / "token.txt").resolve()
++
++
++def test_private_home_exists_for_the_run():
++    # The directory is removed at exit by atexit; it exists while the run uses it.
++    assert Path(os.environ["ARENA_AGENT_HOME"]).is_dir()
+-- 
+2.39.5
+

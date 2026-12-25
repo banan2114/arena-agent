@@ -1,0 +1,245 @@
+From b31d75a94213d9fe00d36d0e989e06f13c2edc46 Mon Sep 17 00:00:00 2001
+From: banan2114 <89393349+banan2114@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:59:09 +0000
+Subject: [PATCH] exec timeout, auth log flood, agent tokens in rate limiter
+ (#134 #537 #538)
+
+#134: a negative timeout (body or X-Arena-Timeout header, and api_v2) was kept
+because '-5 or default' is truthy, so the command ran and then reported a
+timeout. Only positive values are used now.
+
+#537: the auth-failure warning was logged for every rejected request past the
+threshold; it is logged once when the window trips.
+
+#538: a valid agent token (agent-<id>-<hex>) was counted as anonymous by both
+rate limiters because the roster lookup does not know agent tokens; it now
+counts as that agent.
+
+Not changed (needs an owner decision): /v1/exec has no default per-endpoint
+rate limit (config-driven), #454 dashboard token-in-URL needs a cookie
+exchange design, #550 update does not install new dependencies.
+
+Co-authored-by: arena-ai-coding-agent[bot] <298482267+arena-ai-coding-agent[bot]@users.noreply.github.com>
+---
+ arena/api_v2/exec_handler.py                  |  4 +-
+ arena/auth/runtime.py                         |  4 +-
+ arena/exec/handlers.py                        |  2 +
+ arena/exec/request_shape.py                   | 12 ++++-
+ arena/wiring/runtime_wrappers.py              |  9 +++-
+ ..._auth_flood_and_agent_ratelimit_537_538.py | 54 +++++++++++++++++++
+ tests/test_exec_negative_timeout_134.py       | 39 ++++++++++++++
+ 7 files changed, 118 insertions(+), 6 deletions(-)
+ create mode 100644 tests/test_auth_flood_and_agent_ratelimit_537_538.py
+ create mode 100644 tests/test_exec_negative_timeout_134.py
+
+diff --git a/arena/api_v2/exec_handler.py b/arena/api_v2/exec_handler.py
+index 4f1b83e5..29f533df 100644
+--- a/arena/api_v2/exec_handler.py
++++ b/arena/api_v2/exec_handler.py
+@@ -12,7 +12,7 @@ from arena.security_commands import command_allowlist_reason
+ 
+ 
+ async def run_unsandboxed_exec(ctx: ApiV2HandlerContext, request: web.Request, cmd: str, data: dict) -> dict:
+-    timeout = min(int(data.get("timeout", 60)), ctx.cfg_get_max_timeout(request))
++    timeout = max(1, min(int(data.get("timeout", 60)), ctx.cfg_get_max_timeout(request)))  # #134: never negative
+     try:
+         proc = await asyncio.create_subprocess_shell(
+             cmd,
+@@ -46,7 +46,7 @@ async def run_sandboxed_exec(ctx: ApiV2HandlerContext, cmd: str, data: dict) ->
+             "api_version": "2",
+             "_status": 403,
+         }
+-    timeout = min(int(data.get("timeout", 30)), ctx.sandbox_config["max_cpu_seconds"])
++    timeout = max(1, min(int(data.get("timeout", 30)), ctx.sandbox_config["max_cpu_seconds"]))  # #134: never negative
+     result = await ctx.run_sandboxed(cmd, timeout=timeout)
+     result["sandbox"] = True
+     result["api_version"] = "2"
+diff --git a/arena/auth/runtime.py b/arena/auth/runtime.py
+index 82d3be8c..36134a6c 100644
+--- a/arena/auth/runtime.py
++++ b/arena/auth/runtime.py
+@@ -142,7 +142,9 @@ def make_auth_runtime(ctx: AuthRuntimeContext) -> AuthRuntime:
+                 ctx.rate_limit_store[key] = []
+             ctx.rate_limit_store[key] = [t for t in ctx.rate_limit_store[key] if now - t < 60]
+             if len(ctx.rate_limit_store[key]) >= 10:
+-                ctx.log_warning("[Auth-RateLimit] IP %s has %d failed auth attempts in 60s", peer, len(ctx.rate_limit_store[key]))
++                # #537: say it once when the window trips, not on every rejected request.
++                if len(ctx.rate_limit_store[key]) == 10:
++                    ctx.log_warning("[Auth-RateLimit] IP %s has %d failed auth attempts in 60s", peer, len(ctx.rate_limit_store[key]))
+                 return ctx.cors_json_response(
+                     {"ok": False, "error": "too many failed auth attempts, try again later"},
+                     status=429,
+diff --git a/arena/exec/handlers.py b/arena/exec/handlers.py
+index a35b02c3..e9a69be2 100644
+--- a/arena/exec/handlers.py
++++ b/arena/exec/handlers.py
+@@ -247,6 +247,8 @@ def make_exec_handlers(ctx: ExecHandlerContext) -> ExecHandlers:
+         try:
+             timeout = min(int(request.headers.get("X-Arena-Timeout", cfg["timeout"])),
+                           cfg["max_timeout"])
++            if timeout <= 0:  # a negative header is not a timeout (#134)
++                timeout = int(cfg["timeout"])
+         except (TypeError, ValueError):
+             timeout = int(cfg["timeout"])
+         max_output = int(cfg["max_output"])
+diff --git a/arena/exec/request_shape.py b/arena/exec/request_shape.py
+index 04b1b9ca..037ce5fe 100644
+--- a/arena/exec/request_shape.py
++++ b/arena/exec/request_shape.py
+@@ -257,6 +257,11 @@ def requested_cwd(data: dict[str, Any], root: Path,
+                       under_root=under_root)
+ 
+ 
++def _positive_or(value: int, default: int) -> int:
++    """``value`` when it is a positive number, else ``default`` (0 and negatives included)."""
++    return value if value > 0 else default
++
++
+ def limits_and_env(data: dict[str, Any], cfg: Any, ctx: Any) -> tuple[int, int, dict[str, str]]:
+     """The three request-scoped limits both exec handlers read the same way.
+ 
+@@ -271,11 +276,14 @@ def limits_and_env(data: dict[str, Any], cfg: Any, ctx: Any) -> tuple[int, int,
+     # client sending `{"timeout": 0}` -- which works today -- would get
+     # `asyncio.wait_for(timeout=0)` and an immediate 408. A bug fix must not
+     # break a request that currently succeeds (cubic caught this).
++    # Negative values are not "a value": `-5 or default` keeps -5, and
++    # asyncio.wait_for(-5) then reports a timeout after the command started
++    # (#134). Only a positive number is used; anything else takes the default.
+     timeout = min(
+-        body_int(data, "timeout", default=0) or int(cfg["timeout"]),
++        _positive_or(body_int(data, "timeout", default=0), int(cfg["timeout"])),
+         cfg["max_timeout"])
+     max_output = min(
+-        body_int(data, "max_output", default=0) or int(ctx.default_max_output),
++        _positive_or(body_int(data, "max_output", default=0), int(ctx.default_max_output)),
+         cfg["max_output"])
+     env = os.environ.copy()
+     env.update(filter_caller_env(_caller_env(data)))
+diff --git a/arena/wiring/runtime_wrappers.py b/arena/wiring/runtime_wrappers.py
+index 0d973318..fc4d2261 100644
+--- a/arena/wiring/runtime_wrappers.py
++++ b/arena/wiring/runtime_wrappers.py
+@@ -14,7 +14,14 @@ def _rate_limit_checks(g: MutableMapping[str, Any], env: RuntimeEnv) -> tuple[An
+     """Build the per-endpoint and the per-address limiter around one roster lookup per request."""
+     def role(request: web.Request) -> tuple[bool, str]:
+         if "_rl_role" not in request:
+-            request["_rl_role"] = g["check_auth_with_role"](request)
++            is_auth, role_name = g["check_auth_with_role"](request)
++            # #538: a valid multi-agent token is a known caller. The roster lookup
++            # above does not know `agent-<id>-<hex>`, so without this every agent
++            # was counted as an anonymous caller of its address.
++            check_auth = g.get("check_auth")
++            if not is_auth and check_auth is not None and check_auth(request) and "agent_id" in request:
++                is_auth, role_name = True, f"agent:{request['agent_id']}"
++            request["_rl_role"] = (is_auth, role_name)
+         return request["_rl_role"]
+ 
+     def per_endpoint(request: web.Request) -> web.Response | None:
+diff --git a/tests/test_auth_flood_and_agent_ratelimit_537_538.py b/tests/test_auth_flood_and_agent_ratelimit_537_538.py
+new file mode 100644
+index 00000000..48a18864
+--- /dev/null
++++ b/tests/test_auth_flood_and_agent_ratelimit_537_538.py
+@@ -0,0 +1,54 @@
++"""#537: the auth-failure warning is written once per window, not per rejected request.
++#538: a valid agent token is a known caller for the rate limiter, not anonymous."""
++from __future__ import annotations
++
++import types
++
++from arena.wiring.runtime_wrappers import _rate_limit_checks
++
++
++class _Req(dict):
++    """Minimal stand-in for aiohttp's request: a mapping plus .remote."""
++    remote = "10.0.0.5"
++
++
++def _env():
++    return types.SimpleNamespace(rl_check_rate_limit_v2=None, rl_check_rate_limit=None, _cors_json_response=None)
++
++
++def _roles(g):
++    per_endpoint, per_address = _rate_limit_checks(g, _env())
++    seen = {}
++
++    def capture(request, check_auth_with_role_fn, cors_json_response_fn):
++        seen["role"] = check_auth_with_role_fn(request)
++        return None
++
++    env = _env()
++    env.rl_check_rate_limit_v2 = capture
++    per_endpoint2, _ = _rate_limit_checks(g, env)
++    req = _Req()
++    per_endpoint2(req)
++    return seen["role"]
++
++
++def test_valid_agent_token_is_not_anonymous():
++    def check_auth_with_role(request):
++        return (False, "anonymous")
++
++    def check_auth(request):
++        request["agent_id"] = "a1"
++        return True
++
++    role = _roles({"check_auth_with_role": check_auth_with_role, "check_auth": check_auth})
++    assert role == (True, "agent:a1")
++
++
++def test_unknown_token_stays_anonymous():
++    role = _roles({"check_auth_with_role": lambda r: (False, "anonymous"), "check_auth": lambda r: False})
++    assert role == (False, "anonymous")
++
++
++def test_master_token_role_is_unchanged():
++    role = _roles({"check_auth_with_role": lambda r: (True, "admin"), "check_auth": lambda r: True})
++    assert role == (True, "admin")
+diff --git a/tests/test_exec_negative_timeout_134.py b/tests/test_exec_negative_timeout_134.py
+new file mode 100644
+index 00000000..9cfdf367
+--- /dev/null
++++ b/tests/test_exec_negative_timeout_134.py
+@@ -0,0 +1,39 @@
++"""#134: a negative or zero timeout must not reach asyncio.wait_for or the process."""
++from __future__ import annotations
++
++import pytest
++
++from arena.exec.request_shape import _positive_or, limits_and_env
++
++
++class _Cfg(dict):
++    pass
++
++
++class _Ctx:
++    default_max_output = 1000
++
++
++@pytest.mark.parametrize("raw", [-5, -1])
++def test_negative_timeout_takes_the_default(raw):
++    cfg = _Cfg(timeout=30, max_timeout=120, max_output=5000)
++    timeout, _max_output, _env = limits_and_env({"timeout": raw}, cfg, _Ctx())
++    assert timeout == 30
++
++
++def test_zero_timeout_still_takes_the_default():
++    cfg = _Cfg(timeout=30, max_timeout=120, max_output=5000)
++    timeout, _, _ = limits_and_env({"timeout": 0}, cfg, _Ctx())
++    assert timeout == 30
++
++
++def test_positive_timeout_is_kept_and_clamped():
++    cfg = _Cfg(timeout=30, max_timeout=120, max_output=5000)
++    assert limits_and_env({"timeout": 45}, cfg, _Ctx())[0] == 45
++    assert limits_and_env({"timeout": 999}, cfg, _Ctx())[0] == 120
++
++
++def test_positive_or_helper():
++    assert _positive_or(-3, 9) == 9
++    assert _positive_or(0, 9) == 9
++    assert _positive_or(4, 9) == 4
+-- 
+2.39.5
+

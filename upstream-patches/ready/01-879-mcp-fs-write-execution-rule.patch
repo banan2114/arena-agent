@@ -1,0 +1,140 @@
+From cfb09f302a995ef9cff0bbc802e28b96f919f74c Mon Sep 17 00:00:00 2001
+From: banan2114 <89393349+banan2114@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:49:06 +0000
+Subject: [PATCH] MCP fs writers apply the execution-on-write rule (#879)
+
+fs.write, fs.write_base64, fs.edit and fs.create refused only the sensitive
+names, so .bashrc, ~/.local/bin/* and autostart entries could be written
+through MCP while the REST upload/edit/create routes refused them. The MCP
+writers now call the same _execution_on_write_error check; the standalone
+fs.write does too. Regression tests cover both write and create.
+
+Co-authored-by: arena-ai-coding-agent[bot] <298482267+arena-ai-coding-agent[bot]@users.noreply.github.com>
+---
+ arena/mcp/fs_policy.py                        | 13 +++++++
+ arena/mcp/standalone_tools.py                 |  5 +++
+ arena/mcp/tool_fs.py                          | 11 +++++-
+ ...est_mcp_fs_write_execution_on_write_879.py | 38 +++++++++++++++++++
+ 4 files changed, 65 insertions(+), 2 deletions(-)
+ create mode 100644 tests/test_mcp_fs_write_execution_on_write_879.py
+
+diff --git a/arena/mcp/fs_policy.py b/arena/mcp/fs_policy.py
+index 859e062c..27a49f63 100644
+--- a/arena/mcp/fs_policy.py
++++ b/arena/mcp/fs_policy.py
+@@ -47,3 +47,16 @@ def refusal(raw: Path, action: str = "accessing", *, resolved: Path | None = Non
+     except (OSError, RuntimeError):
+         return f"{action} {raw.name} is not allowed"
+     return None if error is None else error[0]
++
++
++def write_refusal(resolved: Path, action: str = "writing") -> str | None:
++    """Why a write to this resolved path is off-limits, or None when it is clear.
++
++    The MCP writers apply the same execution-on-write rule as the REST upload,
++    edit and create routes (``.bashrc``, ``~/.local/bin``, autostart): a file
++    that runs code when it is replaced must not be written through ``fs.*``.
++    """
++    from arena.files.sandbox import _execution_on_write_error
++
++    error = _execution_on_write_error(resolved, Path.home().resolve(), action=action)
++    return None if error is None else error[0]
+diff --git a/arena/mcp/standalone_tools.py b/arena/mcp/standalone_tools.py
+index 7de13e17..a92f8b47 100644
+--- a/arena/mcp/standalone_tools.py
++++ b/arena/mcp/standalone_tools.py
+@@ -135,6 +135,11 @@ def _tool_fs_read(args: dict) -> dict:
+ 
+ def _tool_fs_write(args: dict) -> dict:
+     p = _jail(args["path"])
++    from arena.mcp.fs_policy import write_refusal
++
++    refused = write_refusal(_Path(p))
++    if refused is not None:
++        raise PathJailError(refused)
+     # A refusal (WriteRefused) is answered by the boundary in call_tool, like PathJailError.
+     return store(p, wanted_bytes("fs.write", args))
+ 
+diff --git a/arena/mcp/tool_fs.py b/arena/mcp/tool_fs.py
+index feef3a65..9d72bb5a 100644
+--- a/arena/mcp/tool_fs.py
++++ b/arena/mcp/tool_fs.py
+@@ -21,7 +21,11 @@ _MCP_BLOCKED_FILES = SENSITIVE_FILE_BASENAMES
+ _REFUSAL_VERBS = {"write": "writing", "edit": "editing"}
+ 
+ 
+-def _validate_home_path(path: str, ctx, action: str = "accessing") -> tuple[Path | None, dict[str, Any] | None]:
++# Tools that put bytes on disk: they also get the execution-on-write rule.
++_WRITE_TOOLS = {"fs.write", "fs.write_base64", "fs.edit", "fs.create"}
++
++
++def _validate_home_path(path: str, ctx, action: str = "accessing", *, write: bool = False) -> tuple[Path | None, dict[str, Any] | None]:
+     """Resolve ``path`` inside the home directory, or say why it is refused.
+ 
+     The name is compared first and the directory rule last, so the two
+@@ -37,6 +41,8 @@ def _validate_home_path(path: str, ctx, action: str = "accessing") -> tuple[Path
+     if not ctx.under_root(resolved, home):
+         return None, {"isError": True, "content": [{"type": "text", "text": "BLOCKED: path outside home directory"}]}
+     reason = fs_policy.refusal(Path(path), action, resolved=resolved)
++    if reason is None and write:
++        reason = fs_policy.write_refusal(resolved, action)
+     if reason is not None:
+         return None, {"isError": True, "content": [{"type": "text", "text": f"BLOCKED: {reason}"}]}
+     return resolved, None
+@@ -81,7 +87,8 @@ def handle_fs_tool(name: str, args: dict[str, Any], *, ctx) -> dict[str, Any] |
+         return _safe_edit_text_result(rollback_change(rollback_id, force=bool(args.get("force", False))))
+ 
+     p = os.path.expanduser(args.get("path") or "")
+-    path, err = _validate_home_path(p, ctx, _REFUSAL_VERBS.get(name.removeprefix("fs."), "accessing"))
++    path, err = _validate_home_path(p, ctx, _REFUSAL_VERBS.get(name.removeprefix("fs."), "accessing"),
++                                    write=name in _WRITE_TOOLS)
+     if err:
+         return err
+     assert path is not None  # the guard above already proved this
+diff --git a/tests/test_mcp_fs_write_execution_on_write_879.py b/tests/test_mcp_fs_write_execution_on_write_879.py
+new file mode 100644
+index 00000000..34bb747b
+--- /dev/null
++++ b/tests/test_mcp_fs_write_execution_on_write_879.py
+@@ -0,0 +1,38 @@
++"""#879: MCP fs.write / fs.create apply the execution-on-write rule the REST writers apply."""
++from __future__ import annotations
++
++import types
++from pathlib import Path
++
++import pytest
++
++from arena.mcp.tool_fs import handle_fs_tool
++
++
++@pytest.fixture()
++def home(tmp_path, monkeypatch):
++    monkeypatch.setenv("HOME", str(tmp_path))
++    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
++    return tmp_path
++
++
++def _ctx():
++    return types.SimpleNamespace(under_root=lambda p, root: str(p).startswith(str(root)))
++
++
++@pytest.mark.parametrize("name", ["fs.write", "fs.create"])
++@pytest.mark.parametrize("rel", [".bashrc", ".local/bin/git", ".config/autostart/x.desktop"])
++def test_execution_on_write_targets_are_refused(home, name, rel):
++    target = home / rel
++    target.parent.mkdir(parents=True, exist_ok=True)
++    result = handle_fs_tool(name, {"path": str(target), "content": "x"}, ctx=_ctx())
++    assert result["isError"] is True
++    assert "not allowed" in result["content"][0]["text"]
++    assert not target.exists()
++
++
++def test_ordinary_write_still_works(home):
++    target = home / "notes.txt"
++    result = handle_fs_tool("fs.write", {"path": str(target), "content": "x"}, ctx=_ctx())
++    assert not result.get("isError")
++    assert target.read_text() == "x"
+-- 
+2.39.5
+

@@ -1,0 +1,121 @@
+From f020821ca5dc9a9983f6b72324771c395150e02f Mon Sep 17 00:00:00 2001
+From: banan2114 <89393349+banan2114@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 19:20:45 +0000
+Subject: [PATCH 1/2] Close #806 #885 (checked in code first)
+
+#885: fs.search with a glob sorted the whole rglob before the file limit could
+stop it, so a search from home did not finish. The glob walk now streams.
+
+#806: credential key names passwd, jwt, access_key and accesskey were missing
+from the redaction list.
+
+Co-authored-by: arena-ai-coding-agent[bot] <298482267+arena-ai-coding-agent[bot]@users.noreply.github.com>
+---
+ arena/mcp/tool_fs_search.py   |  8 ++++++--
+ arena/observability/redact.py |  2 ++
+ tests/test_batch_806_885.py   | 35 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 43 insertions(+), 2 deletions(-)
+ create mode 100644 tests/test_batch_806_885.py
+
+diff --git a/arena/mcp/tool_fs_search.py b/arena/mcp/tool_fs_search.py
+index afd1013d..6c62aa05 100644
+--- a/arena/mcp/tool_fs_search.py
++++ b/arena/mcp/tool_fs_search.py
+@@ -200,8 +200,12 @@ def _collect_files(root: Path, glob_filter: str, ctx) -> _Found:
+ 
+ 
+ def _matching(root: Path, glob_filter: str) -> Iterator[Path]:
+-    """The files under root whose name matches the pattern, in order."""
+-    return (fpath for fpath in sorted(root.rglob(glob_filter)) if fpath.is_file())
++    """The files under root whose name matches the pattern, as the filesystem yields them.
++
++    Streamed, not sorted: sorting walked the whole tree before the file limit could
++    stop it, so a search from the home directory did not answer in time (#885).
++    """
++    return (fpath for fpath in root.rglob(glob_filter) if fpath.is_file())
+ 
+ 
+ def _entered(name: str) -> bool:
+diff --git a/arena/observability/redact.py b/arena/observability/redact.py
+index f41af146..fbb56c16 100644
+--- a/arena/observability/redact.py
++++ b/arena/observability/redact.py
+@@ -47,6 +47,8 @@ SENSITIVE_KEY_SUBSTRINGS: frozenset[str] = frozenset({
+     "token", "authorization", "password", "secret",
+     "api_key", "apikey", "credential", "passphrase",
+     "private_key", "privatekey",
++    # #806: credential names the list above missed.
++    "passwd", "jwt", "access_key", "accesskey",
+ })
+ 
+ 
+diff --git a/tests/test_batch_806_885.py b/tests/test_batch_806_885.py
+new file mode 100644
+index 00000000..33e5e220
+--- /dev/null
++++ b/tests/test_batch_806_885.py
+@@ -0,0 +1,35 @@
++"""Regression tests for IvanSkainet/arena-agent #806 and #885."""
++from __future__ import annotations
++
++import time
++
++from arena.mcp import tool_fs_search
++from arena.observability import redact
++
++
++def test_806_more_credential_key_names_are_redacted():
++    for key in ("passwd", "jwt", "access_key", "AWS_ACCESS_KEY"):
++        assert any(s in key.lower() for s in redact.SENSITIVE_KEY_SUBSTRINGS), key
++
++
++def test_885_glob_search_streams_and_stops_at_the_limit(tmp_path, monkeypatch):
++    for i in range(50):
++        d = tmp_path / f"d{i}"
++        d.mkdir()
++        (d / "f.txt").write_text("x")
++    seen = []
++    real_rglob = tool_fs_search.Path.rglob
++
++    def counting_rglob(self, pattern):
++        for item in real_rglob(self, pattern):
++            seen.append(item)
++            yield item
++
++    monkeypatch.setattr(tool_fs_search.Path, "rglob", counting_rglob)
++    files = list(tool_fs_search._matching(tmp_path, "*.txt"))
++    assert len(files) == 50
++    # Streamed: the first match is available before the whole tree has been walked.
++    seen.clear()
++    gen = tool_fs_search._matching(tmp_path, "*.txt")
++    next(gen)
++    assert len(seen) < 50
+-- 
+2.39.5
+
+
+From dabc9b0a4dfb0a0401272ce2a0e92a437006d5bf Mon Sep 17 00:00:00 2001
+From: banan2114 <89393349+banan2114@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 19:20:52 +0000
+Subject: [PATCH 2/2] Remove unused import in batch 806/885 test
+
+Co-authored-by: arena-ai-coding-agent[bot] <298482267+arena-ai-coding-agent[bot]@users.noreply.github.com>
+---
+ tests/test_batch_806_885.py | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/tests/test_batch_806_885.py b/tests/test_batch_806_885.py
+index 33e5e220..1ef089ea 100644
+--- a/tests/test_batch_806_885.py
++++ b/tests/test_batch_806_885.py
+@@ -1,7 +1,6 @@
+ """Regression tests for IvanSkainet/arena-agent #806 and #885."""
+ from __future__ import annotations
+ 
+-import time
+ 
+ from arena.mcp import tool_fs_search
+ from arena.observability import redact
+-- 
+2.39.5
+
