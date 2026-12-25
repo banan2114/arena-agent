@@ -139,7 +139,8 @@ def test_screenshot_window_uses_window_crop(monkeypatch):
     payload = _text(handle_desktop_app_tool("desktop_app.screenshot_window", {"title": "Cheat Engine", "max_width": 500, "format": "base64"}, ctx=object()))
     assert payload["ok"] is True
     assert payload["target"]["title"] == "Cheat Engine"
-    assert calls[3] == (
+    shots = [c for c in calls if c[0] == "/v1/desktop/screenshot"]
+    assert shots[0] == (
         "/v1/desktop/screenshot",
         {"format": "base64", "region_x": 20, "region_y": 20, "region_width": 1000, "region_height": 700, "quality": 80, "max_width": 500},
     )
