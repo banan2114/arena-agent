@@ -76,8 +76,8 @@ def test_create_persists_and_lists(home):
     )
     assert res["ok"], res
     assert res["tool"]["name"] == "custom.echoish"
-    # exec.echo is safe-ish (not in any bucket -> unknown -> medium)
-    assert res["tool"]["risk"] == "medium"
+    # exec.echo only returns its text: rated safe by the #765 table (it used to be unrated -> medium)
+    assert res["tool"]["risk"] == "safe"
     names = [t["name"] for t in ct.list_tools()]
     assert "custom.echoish" in names
     # persisted on disk
