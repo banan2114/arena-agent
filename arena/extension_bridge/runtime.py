@@ -147,7 +147,10 @@ def make_extension_bridge_runtime(ctx: ExtensionBridgeRuntimeContext) -> Extensi
             parsed = result.get("parsed") if (isinstance(result, dict) and isinstance(result.get("parsed"), dict)) else {}
             raw_err = raw.get("isError", False) if isinstance(raw, dict) else False
             parsed_ok = parsed.get("ok") if isinstance(parsed, dict) else True
-            ok = not bool(raw_err) and (parsed_ok is not False)
+            # #803: exec.exec answers its exit code, not an ok flag; a non-zero exit is a failed call.
+            exit_code = parsed.get("exit") if isinstance(parsed, dict) else None
+            exit_failed = isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
+            ok = not bool(raw_err) and (parsed_ok is not False) and not exit_failed
             executed.append({
                 "id": call.get("id"), "tool": call.get("tool"), "ok": ok, "risk": call.get("risk"), "result": result,
             })

@@ -398,17 +398,27 @@ def _ps_quote(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
+def _as_answer(payload: dict[str, Any]) -> dict[str, Any]:
+    """A refusal is already an error result (isError set); anything else is JSON text.
+
+    Wrapping a refusal as text hid the error from MCP clients that look at isError (#800).
+    """
+    if payload.get("isError"):
+        return payload
+    return text_content(json.dumps(payload, ensure_ascii=False))
+
+
 def handle_net_tool(name: str, args: dict[str, Any], *, ctx, run_sd) -> dict[str, Any] | None:
     if name == "net.http":
-        return text_content(json.dumps(_handle_net_http(args), ensure_ascii=False))
+        return _as_answer(_handle_net_http(args))
     if name == "secrets.get":
-        return text_content(json.dumps(_handle_secrets_get(args), ensure_ascii=False))
+        return _as_answer(_handle_secrets_get(args))
     if name == "secrets.list":
-        return text_content(json.dumps(_handle_secrets_list(args), ensure_ascii=False))
+        return _as_answer(_handle_secrets_list(args))
     if name == "sudo.run":
-        return text_content(json.dumps(_handle_sudo_run(args, ctx=ctx, run_sd=run_sd), ensure_ascii=False))
+        return _as_answer(_handle_sudo_run(args, ctx=ctx, run_sd=run_sd))
     if name == "admin.run":
-        return text_content(json.dumps(_handle_admin_run(args, ctx=ctx), ensure_ascii=False))
+        return _as_answer(_handle_admin_run(args, ctx=ctx))
     return None
 
 

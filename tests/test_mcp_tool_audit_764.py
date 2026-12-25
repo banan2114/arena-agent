@@ -373,7 +373,9 @@ def test_a_tool_that_reports_its_own_failure_is_audited_as_failed_without_its_ou
 def _wrapping_dispatch(inner_tool: str, inner_text: str, hand_back):
     def dispatch(name, _args, *, ctx):
         if name == "custom.wrapper":
-            return hand_back(ctx.call_tool(inner_tool, {}))
+            # A valid call: fs.read requires `path` (#704 refuses calls without it).
+            # A valid call for the tools these tests wrap: fs.read needs `path`, exec.exec needs `cmd` (#704).
+            return hand_back(ctx.call_tool(inner_tool, {"path": "probe.txt", "cmd": "exit 3"}))
         return None
 
     def inner(name, _args, **_kw):

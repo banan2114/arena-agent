@@ -138,6 +138,17 @@ _ARG_SYNONYMS: tuple[frozenset[str], ...] = (
 )
 
 
+def _missing_required_args(name: str, args: dict) -> list[str]:
+    """Names the tool's inputSchema requires that the call does not carry (#704)."""
+    if not isinstance(args, dict):
+        return []
+    for tool in MCP_TOOLS:
+        if tool.get("name") == name:
+            required = (tool.get("inputSchema") or {}).get("required") or []
+            return [key for key in required if key not in args]
+    return []
+
+
 def _accept_synonyms(tool: str, args: dict) -> dict:
     """Let a caller name an argument any of the ways the surface names it."""
     if not isinstance(args, dict) or not args:
@@ -237,6 +248,11 @@ def make_mcp_tool_runtime(ctx: McpToolContext) -> McpToolRuntime:
         """Return the result and, when the dispatcher itself refused the call, what the audit record says."""
         try:
             args = _accept_synonyms(name, args)
+            # #704: a call without a required argument is refused, not run with a default
+            # (`fs.write {path, data}` used to truncate the file, #680).
+            missing = _missing_required_args(name, args)
+            if missing:
+                return _refusal(f"ERROR: missing required argument(s) for {name}: {', '.join(missing)}")
             # v4.97.0: full agent stop (kill-switch). Read-only tools still
             # pass so the agent can explain itself; anything that can act on
             # the machine is refused while the halt flag is set. This is the
