@@ -169,6 +169,24 @@ def _refusing_invalid(app: Any, *, require_method: bool = False) -> Any:
     return wrapped
 
 
+TOOL_CALL_MAX_S = 1800.0
+
+
+def _call_budget(arguments: Any) -> float:
+    """How long the transport waits for one tools/call (#840).
+
+    The fixed TOOL_CALL_S cut off a call whose own timeout was longer (the tool kept running).
+    A call that asks for a longer timeout gets it plus a margin, up to TOOL_CALL_MAX_S.
+    """
+    budget = TOOL_CALL_S
+    if isinstance(arguments, dict):
+        for key, scale in (("timeout", 1.0), ("timeout_ms", 0.001)):
+            raw = arguments.get(key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+                budget = max(budget, min(float(raw) * scale, TOOL_CALL_MAX_S) + 15.0)
+    return min(budget, TOOL_CALL_MAX_S)
+
+
 def _selected(tools: list[dict[str, Any]], wanted: catalogue.Selection | None) -> list[dict[str, Any]]:
     """The tools of the selection the request asked for; a name that matches nothing is refused."""
     if wanted is None:
@@ -212,6 +230,13 @@ class SdkMcp:
         self, request_context: ServerRequestContext[Any], params: CallToolRequestParams
     ) -> CallToolResult:
         request_id = _sdk_request_id(request_context)
+        wanted = _SELECTION.get()
+        if wanted is not None:
+            # #846: /mcp?tools=... filters the listing, and the call must honour the same set.
+            listed = self._ctx.handle_rpc({"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}})
+            allowed = {t["name"] for t in _selected(listed["result"]["tools"], wanted)} if listed and "result" in listed else set()
+            if params.name not in allowed:
+                raise MCPError(-32602, f"tool {params.name} is not in the selection this endpoint serves")
         msg = {
             "jsonrpc": "2.0",
             "id": request_id,
@@ -221,7 +246,7 @@ class SdkMcp:
         try:
             out = await asyncio.wait_for(
                 asyncio.get_running_loop().run_in_executor(self._ctx.executor, self._ctx.handle_rpc, msg),
-                timeout=TOOL_CALL_S,
+                timeout=_call_budget(params.arguments),
             )
         except asyncio.TimeoutError:
             raise MCPError(-32000, "MCP tools/call timed out in bridge transport; the tool may still be running") from None
