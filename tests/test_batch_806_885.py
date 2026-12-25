@@ -1,7 +1,6 @@
 """Regression tests for IvanSkainet/arena-agent #806 and #885."""
 from __future__ import annotations
 
-
 from arena.mcp import tool_fs_search
 from arena.observability import redact
 
