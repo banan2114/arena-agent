@@ -83,7 +83,18 @@ cp "$BUILD/base.apk" "$BUILD/unsigned.apk"
 # on every release and make in-place app upgrades impossible.
 KS="${ARENA_ANDROID_KEYSTORE:-$BUILD/arena.jks}"
 KEY_ALIAS="${ARENA_ANDROID_KEY_ALIAS:-arena}"
-export ARENA_ANDROID_STORE_PASSWORD="${ARENA_ANDROID_STORE_PASSWORD:-arenabridge}"
+# No hardcoded default password: a configured release keystore MUST be
+# accompanied by an explicit password, otherwise anyone could re-sign the APK
+# with a known value. A freshly generated debug keystore gets a random password
+# instead (it is not persisted, so rebuilds regenerate the disposable keystore).
+if [ -z "${ARENA_ANDROID_STORE_PASSWORD:-}" ]; then
+  if [ -n "${ARENA_ANDROID_KEYSTORE:-}" ]; then
+    die "ARENA_ANDROID_STORE_PASSWORD is required when a release keystore is configured (ARENA_ANDROID_KEYSTORE is set)"
+  fi
+  ARENA_ANDROID_STORE_PASSWORD="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)"
+  say "generated a random debug keystore password (not persisted; rebuilds regenerate the keystore)"
+fi
+export ARENA_ANDROID_STORE_PASSWORD
 export ARENA_ANDROID_KEY_PASSWORD="${ARENA_ANDROID_KEY_PASSWORD:-$ARENA_ANDROID_STORE_PASSWORD}"
 if [ ! -f "$KS" ]; then
     if [ -n "${ARENA_ANDROID_KEYSTORE:-}" ]; then
