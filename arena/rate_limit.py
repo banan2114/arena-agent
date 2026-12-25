@@ -18,7 +18,10 @@ _rl_v2_config: dict[str, Any] = {
     "enabled": True,
     "default_limit": 300,
     "per_user_limits": {},
-    "per_endpoint_limits": {},
+    # #134: /v1/exec had no limit of its own. Effective limit = min(default, endpoint),
+    # so this only tightens: 120 runs a minute (2 per second) is far above normal agent
+    # use and stops a flood of exec calls. Change it with update_rate_limit_config.
+    "per_endpoint_limits": {"/v1/exec": 120},
     "window_seconds": 60,
 }
 _rl_v2_store: dict[str, dict[str, list[float]]] = {}

@@ -212,6 +212,13 @@ def _serve_runtime(args: argparse.Namespace, ctx: CliContext) -> None:
     _join_zerotier(ctx)
 
     ctx.log_info("Arena Unified Bridge v%s on http://%s:%s", ctx.version, args.bind, args.port)
+    try:
+        from arena.deps_floor import below_floor
+
+        for problem in below_floor():
+            ctx.log_warning("[deps] %s -- run pip install -r requirements.txt", problem)
+    except Exception as exc:  # the check must never stop the bridge from starting
+        ctx.log_info("[deps] floor check skipped: %s", exc)
     ctx.log_info("profile=%s root=%s audit=%s max_concurrent=%s", args.profile, root, ctx.audit_path, args.max_concurrent)
     ctx.log_info("All services multiplexed on single port: bridge, MCP, SSE, WS, gateway, dashboard, task-runner")
     ctx.log_info("Stop with Ctrl+C.")
