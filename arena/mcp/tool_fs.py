@@ -21,7 +21,11 @@ _MCP_BLOCKED_FILES = SENSITIVE_FILE_BASENAMES
 _REFUSAL_VERBS = {"write": "writing", "edit": "editing"}
 
 
-def _validate_home_path(path: str, ctx, action: str = "accessing") -> tuple[Path | None, dict[str, Any] | None]:
+# Tools that put bytes on disk: they also get the execution-on-write rule.
+_WRITE_TOOLS = {"fs.write", "fs.write_base64", "fs.edit", "fs.create"}
+
+
+def _validate_home_path(path: str, ctx, action: str = "accessing", *, write: bool = False) -> tuple[Path | None, dict[str, Any] | None]:
     """Resolve ``path`` inside the home directory, or say why it is refused.
 
     The name is compared first and the directory rule last, so the two
@@ -37,6 +41,8 @@ def _validate_home_path(path: str, ctx, action: str = "accessing") -> tuple[Path
     if not ctx.under_root(resolved, home):
         return None, {"isError": True, "content": [{"type": "text", "text": "BLOCKED: path outside home directory"}]}
     reason = fs_policy.refusal(Path(path), action, resolved=resolved)
+    if reason is None and write:
+        reason = fs_policy.write_refusal(resolved, action)
     if reason is not None:
         return None, {"isError": True, "content": [{"type": "text", "text": f"BLOCKED: {reason}"}]}
     return resolved, None
@@ -81,7 +87,8 @@ def handle_fs_tool(name: str, args: dict[str, Any], *, ctx) -> dict[str, Any] | 
         return _safe_edit_text_result(rollback_change(rollback_id, force=bool(args.get("force", False))))
 
     p = os.path.expanduser(args.get("path") or "")
-    path, err = _validate_home_path(p, ctx, _REFUSAL_VERBS.get(name.removeprefix("fs."), "accessing"))
+    path, err = _validate_home_path(p, ctx, _REFUSAL_VERBS.get(name.removeprefix("fs."), "accessing"),
+                                    write=name in _WRITE_TOOLS)
     if err:
         return err
     assert path is not None  # the guard above already proved this

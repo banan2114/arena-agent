@@ -135,6 +135,11 @@ def _tool_fs_read(args: dict) -> dict:
 
 def _tool_fs_write(args: dict) -> dict:
     p = _jail(args["path"])
+    from arena.mcp.fs_policy import write_refusal
+
+    refused = write_refusal(_Path(p))
+    if refused is not None:
+        raise PathJailError(refused)
     # A refusal (WriteRefused) is answered by the boundary in call_tool, like PathJailError.
     return store(p, wanted_bytes("fs.write", args))
 
