@@ -49,6 +49,13 @@ def _validate_home_path(path: str, ctx, action: str = "accessing", *, write: boo
 
 
 
+def _opened_refusal(actual: Path, ctx, action: str) -> str | None:
+    """The same rules as ``_validate_home_path``, asked about the file a read opened (#881)."""
+    if not ctx.under_root(actual, Path.home().resolve()):
+        return "path outside home directory"
+    return fs_policy.refusal(actual, action, resolved=actual)
+
+
 def _safe_edit_text_result(result: dict[str, Any]) -> dict[str, Any]:
     if not result.get("ok"):
         return {"isError": True, "content": [{"type": "text", "text": f"ERROR: {result.get('error', 'unknown error')}"}]}
@@ -95,7 +102,9 @@ def handle_fs_tool(name: str, args: dict[str, Any], *, ctx) -> dict[str, Any] | 
 
     try:
         if name == "fs.read":
-            return read_answer(path, args.get("max_bytes"))
+            # #881: the file really opened is checked too, not only the path that was resolved.
+            return read_answer(path, args.get("max_bytes"),
+                               recheck=lambda actual: _opened_refusal(actual, ctx, _REFUSAL_VERBS.get("read", "accessing")))
         if name in {"fs.write", "fs.write_base64"}:
             return store(path, wanted_bytes(name, args))
         if name == "fs.list":
