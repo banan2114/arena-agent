@@ -205,6 +205,9 @@ once; none is guesswork.
   with `-p no:randomly` before blaming your own change.
 - Do **not** run `tests/e2e/test_bridge_live.py` through the bridge: it rotates
   the live bearer token and takes the running service down (issue #209).
+  The suite itself now runs with `ARENA_AGENT_HOME` and `ARENA_TOKEN_FILE`
+  pointed at a private temp directory (`tests/conftest.py`, #267/#209), so a
+  test that writes state without naming a path no longer reaches the real token.
 - A stale, inaccessible `%TEMP%\pytest-of-<user>` makes every `tmp_path` test
   error out at once (2064 of them, in one observed run). Symptom is
   `PermissionError: [WinError 5]` inside pytest's own `getbasetemp`. Work around

@@ -39,9 +39,12 @@ reviewable act instead of a silent `urlopen`.
 """
 from __future__ import annotations
 
+import atexit
 import ipaddress
 import os
+import shutil
 import socket
+import tempfile
 from typing import Any
 
 import pytest
@@ -312,6 +315,22 @@ def _hide_ambient_arena_configuration() -> None:
     """
     for name in _ambient_arena_variables():
         del os.environ[name]
+    _private_agent_home_for_the_run()
+
+
+def _private_agent_home_for_the_run() -> None:
+    """Point the agent home and token file at a directory this run owns (#267, #209).
+
+    With no ``ARENA_AGENT_HOME`` the bridge's home is the developer's own, and the token
+    file is in it. A test that rotates the token or writes state without naming a path
+    then rotates the token of the bridge running on the same machine: that bridge goes
+    401 and the operator has to copy the new token by hand. Nothing in the suite should
+    reach the real token, so every run gets a private home that is removed at exit.
+    """
+    home = tempfile.mkdtemp(prefix="arena-test-home-")
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
+    os.environ["ARENA_AGENT_HOME"] = home
+    os.environ["ARENA_TOKEN_FILE"] = os.path.join(home, "token.txt")
 
 
 @pytest.fixture(scope="module")

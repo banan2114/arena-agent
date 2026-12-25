@@ -47,3 +47,16 @@ def refusal(raw: Path, action: str = "accessing", *, resolved: Path | None = Non
     except (OSError, RuntimeError):
         return f"{action} {raw.name} is not allowed"
     return None if error is None else error[0]
+
+
+def write_refusal(resolved: Path, action: str = "writing") -> str | None:
+    """Why a write to this resolved path is off-limits, or None when it is clear.
+
+    The MCP writers apply the same execution-on-write rule as the REST upload,
+    edit and create routes (``.bashrc``, ``~/.local/bin``, autostart): a file
+    that runs code when it is replaced must not be written through ``fs.*``.
+    """
+    from arena.files.sandbox import _execution_on_write_error
+
+    error = _execution_on_write_error(resolved, Path.home().resolve(), action=action)
+    return None if error is None else error[0]

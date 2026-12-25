@@ -47,11 +47,22 @@ def sys_funnel_status(*, subprocess_kwargs: Callable[[], dict[str, Any]] | None 
     return result
 
 
+def _funnel_published_port(ts: str, sp_kwargs: dict[str, Any]) -> int | None:
+    """The local port the tailnet funnel currently publishes, or None when no funnel is up (#758)."""
+    try:
+        out = subprocess.run([ts, "funnel", "status"], capture_output=True, text=True, timeout=10, **sp_kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"(?:127\.0\.0\.1|localhost):(\d+)", (out.stdout or "") + (out.stderr or ""))
+    return int(match.group(1)) if match else None
+
+
 def tailscale_funnel_action(
     action: str,
     port: int,
     *,
     subprocess_kwargs: Callable[[], dict[str, Any]] | None = None,
+    takeover: bool = False,
 ) -> dict[str, Any]:
     action = (action or "").lower()
     if action not in ("start", "stop", "status"):
@@ -72,6 +83,15 @@ def tailscale_funnel_action(
         sp_kwargs.update(subprocess_kwargs())
 
     if action == "start":
+        # #758: `funnel --bg` moves the public address to this bridge. A second bridge on the
+        # same machine used to take it from the running one without a word; refuse unless asked.
+        published = _funnel_published_port(ts, sp_kwargs)
+        if published is not None and published != int(port) and not takeover:
+            return {
+                "ok": False, "action": action, "port": int(port), "funnel_port": published,
+                "error": (f"the funnel already publishes port {published}; starting it on port {port} "
+                          "would take the public address from that bridge. Pass takeover=true to do it anyway."),
+            }
         try:
             result = subprocess.run(
                 [ts, "funnel", "--bg", str(port)],

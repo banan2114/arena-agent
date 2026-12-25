@@ -12,7 +12,7 @@ from arena.security_commands import command_allowlist_reason
 
 
 async def run_unsandboxed_exec(ctx: ApiV2HandlerContext, request: web.Request, cmd: str, data: dict) -> dict:
-    timeout = min(int(data.get("timeout", 60)), ctx.cfg_get_max_timeout(request))
+    timeout = max(1, min(int(data.get("timeout", 60)), ctx.cfg_get_max_timeout(request)))  # #134: never negative
     try:
         proc = await asyncio.create_subprocess_shell(
             cmd,
@@ -46,7 +46,7 @@ async def run_sandboxed_exec(ctx: ApiV2HandlerContext, cmd: str, data: dict) -> 
             "api_version": "2",
             "_status": 403,
         }
-    timeout = min(int(data.get("timeout", 30)), ctx.sandbox_config["max_cpu_seconds"])
+    timeout = max(1, min(int(data.get("timeout", 30)), ctx.sandbox_config["max_cpu_seconds"]))  # #134: never negative
     result = await ctx.run_sandboxed(cmd, timeout=timeout)
     result["sandbox"] = True
     result["api_version"] = "2"

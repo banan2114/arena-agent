@@ -200,8 +200,12 @@ def _collect_files(root: Path, glob_filter: str, ctx) -> _Found:
 
 
 def _matching(root: Path, glob_filter: str) -> Iterator[Path]:
-    """The files under root whose name matches the pattern, in order."""
-    return (fpath for fpath in sorted(root.rglob(glob_filter)) if fpath.is_file())
+    """The files under root whose name matches the pattern, as the filesystem yields them.
+
+    Streamed, not sorted: sorting walked the whole tree before the file limit could
+    stop it, so a search from the home directory did not answer in time (#885).
+    """
+    return (fpath for fpath in root.rglob(glob_filter) if fpath.is_file())
 
 
 def _entered(name: str) -> bool:

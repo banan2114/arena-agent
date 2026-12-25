@@ -142,7 +142,9 @@ def make_auth_runtime(ctx: AuthRuntimeContext) -> AuthRuntime:
                 ctx.rate_limit_store[key] = []
             ctx.rate_limit_store[key] = [t for t in ctx.rate_limit_store[key] if now - t < 60]
             if len(ctx.rate_limit_store[key]) >= 10:
-                ctx.log_warning("[Auth-RateLimit] IP %s has %d failed auth attempts in 60s", peer, len(ctx.rate_limit_store[key]))
+                # #537: say it once when the window trips, not on every rejected request.
+                if len(ctx.rate_limit_store[key]) == 10:
+                    ctx.log_warning("[Auth-RateLimit] IP %s has %d failed auth attempts in 60s", peer, len(ctx.rate_limit_store[key]))
                 return ctx.cors_json_response(
                     {"ok": False, "error": "too many failed auth attempts, try again later"},
                     status=429,

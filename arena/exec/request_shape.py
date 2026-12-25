@@ -257,6 +257,11 @@ def requested_cwd(data: dict[str, Any], root: Path,
                       under_root=under_root)
 
 
+def _positive_or(value: int, default: int) -> int:
+    """``value`` when it is a positive number, else ``default`` (0 and negatives included)."""
+    return value if value > 0 else default
+
+
 def limits_and_env(data: dict[str, Any], cfg: Any, ctx: Any) -> tuple[int, int, dict[str, str]]:
     """The three request-scoped limits both exec handlers read the same way.
 
@@ -271,11 +276,14 @@ def limits_and_env(data: dict[str, Any], cfg: Any, ctx: Any) -> tuple[int, int, 
     # client sending `{"timeout": 0}` -- which works today -- would get
     # `asyncio.wait_for(timeout=0)` and an immediate 408. A bug fix must not
     # break a request that currently succeeds (cubic caught this).
+    # Negative values are not "a value": `-5 or default` keeps -5, and
+    # asyncio.wait_for(-5) then reports a timeout after the command started
+    # (#134). Only a positive number is used; anything else takes the default.
     timeout = min(
-        body_int(data, "timeout", default=0) or int(cfg["timeout"]),
+        _positive_or(body_int(data, "timeout", default=0), int(cfg["timeout"])),
         cfg["max_timeout"])
     max_output = min(
-        body_int(data, "max_output", default=0) or int(ctx.default_max_output),
+        _positive_or(body_int(data, "max_output", default=0), int(ctx.default_max_output)),
         cfg["max_output"])
     env = os.environ.copy()
     env.update(filter_caller_env(_caller_env(data)))

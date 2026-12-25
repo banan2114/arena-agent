@@ -190,7 +190,32 @@ def _shot_format(args: dict[str, Any]) -> str:
     return str(args.get("format") or "image").lower()
 
 
+def _active_window_id(ctx) -> str | None:
+    """The id of the window in front right now, or None when the bridge cannot tell."""
+    res = _bridge_get(ctx, "/v1/desktop/active_window", {})
+    if not isinstance(res, dict) or not res.get("ok") or res.get("id") in (None, ""):
+        return None
+    return str(res["id"])
+
+
 def _screenshot_window(ctx, args: dict[str, Any]) -> dict[str, Any]:
+    """Screenshot of one window; the foreground window is put back afterwards (#876).
+
+    Without a focus change the screen region of the window is only its own pixels when
+    the window is in front. A covered window used to return whatever was on top of it.
+    """
+    before = _active_window_id(ctx) if args.get("focus", True) else None
+    result = _screenshot_window_core(ctx, args)
+    if before is not None and isinstance(result, dict):
+        target_id = str((result.get("target") or {}).get("id") or (result.get("target") or {}).get("internal_id") or "")
+        after = _active_window_id(ctx)
+        if after is not None and after != before and after == target_id:
+            restored = _bridge_call(ctx, "/v1/desktop/focus", {"id": before, "verify": False, "timeout_ms": 1500})
+            result["focus_restored"] = bool(isinstance(restored, dict) and restored.get("ok"))
+    return result
+
+
+def _screenshot_window_core(ctx, args: dict[str, Any]) -> dict[str, Any]:
     resolved = _resolve(ctx, args)
     target = resolved.get("target")
     if not target:
@@ -203,6 +228,13 @@ def _screenshot_window(ctx, args: dict[str, Any]) -> dict[str, Any]:
             return focus_res
         if refreshed:
             target = refreshed
+    else:
+        # focus=false: refuse unless this window is in front (fail closed), instead of
+        # returning the pixels of whatever covers it.
+        target_id = str(target.get("id") or target.get("internal_id") or "")
+        if _active_window_id(ctx) != target_id:
+            return {"ok": False, "error": "window_not_frontmost", "target": target,
+                    "message": "the window is covered; call again with focus=true or bring it forward"}
     geom = _geom(target)
     if not geom:
         return {"ok": False, "error": "window_geometry_unavailable_after_focus" if focus_res else "window_geometry_unavailable", "target": target, "candidates": resolved.get("candidates", []), "focus": focus_res}

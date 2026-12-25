@@ -12,6 +12,7 @@ from aiohttp import web
 
 from arena.app_keys import APP_CFG
 from arena.auth.compare import secrets_equal
+from arena.gui import session_exchange
 from arena.gui.templates import DASHBOARD_V2_HTML, GUI_LOGIN_HTML
 from arena.handler_context import GuiHandlerContext
 
@@ -34,7 +35,9 @@ def make_gui_handlers(ctx: GuiHandlerContext) -> GuiHandlers:
         url_token = request.query.get("token", "")
         # nosemgrep: nan-injection -- bool() on a string tests non-emptiness; NaN/Inf are float-only concerns and cannot come from a string here.
         valid_token = bool(url_token) and secrets_equal(url_token, cfg["token"])
-        if not valid_token:
+        if valid_token:
+            return session_exchange.redirect_without_token(request, cfg["token"])
+        if not session_exchange.session_is_valid(request, cfg["token"]):
             return web.Response(text=GUI_LOGIN_HTML, content_type="text/html", charset="utf-8")
         return web.Response(text=DASHBOARD_V2_HTML, content_type="text/html", charset="utf-8")
 
@@ -152,10 +155,13 @@ def make_gui_handlers(ctx: GuiHandlerContext) -> GuiHandlers:
         # nosemgrep: nan-injection -- bool() on a string tests non-emptiness; NaN/Inf are float-only concerns and cannot come from a string here.
         valid_token = bool(url_token) and secrets_equal(url_token, cfg["token"])
 
-        # No valid URL token — show login page.
-        # (We require the token in the URL because the dashboard HTML needs it for API calls.)
-        if not valid_token:
+        # A valid URL token is exchanged for a session cookie: the address bar, history and
+        # Referer lose the token (#454). A live cookie opens the page the same way.
+        if valid_token:
+            return session_exchange.redirect_without_token(request, cfg["token"])
+        if not session_exchange.session_is_valid(request, cfg["token"]):
             return web.Response(text=GUI_LOGIN_HTML, content_type="text/html", charset="utf-8")
+        url_token = cfg["token"]
         try:
             # Try multiple locations for the dashboard.
             candidates = [
@@ -165,7 +171,7 @@ def make_gui_handlers(ctx: GuiHandlerContext) -> GuiHandlers:
             for html_path in candidates:
                 if html_path.exists():
                     html = html_path.read_text(encoding="utf-8")
-                    # Embed ONLY the URL token — never fall back to cfg["token"].
+                    # Embed the token the page was authorised with (URL exchange or cookie).
                     import html as _html_mod
                     html = html.replace("{{TOKEN}}", _html_mod.escape(url_token))
                     html = html.replace("{{VERSION}}", _html_mod.escape(ctx.version))

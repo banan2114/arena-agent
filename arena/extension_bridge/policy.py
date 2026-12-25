@@ -92,6 +92,36 @@ _TRUSTED_HOSTS = {
 }
 
 
+# #765: tools the three sets above did not name were "unknown", which the kill switch
+# blocked even when read-only and which the risk table did not rate at all. Each is
+# rated here: "dangerous" acts on the machine or starts autonomous work, "medium" changes
+# state or captures something, "safe" only reads.
+_CLASSIFIED_UNKNOWN_TOOLS: dict[str, str] = {
+    **{n: "dangerous" for n in (
+        "fs.write_base64",
+        "desktop_app.click_window_relative", "desktop_app.key_window", "desktop_app.type_window",
+        "input_helper.click", "input_helper.key", "input_helper.move", "input_helper.type",
+        "input_helper.launch", "input_helper.send_chat_command",
+        "mission.autopilot_start", "mission.autopilot_start_async", "mission.autopilot_from_goal",
+        "mission.autopilot_step",
+    )},
+    **{n: "medium" for n in (
+        "desktop_app.screenshot_window", "desktop_app.focus", "browser.shot",
+        "emulator.start", "emulator.stop", "emulator.attach",
+        "sys.notify", "capability_gap.record", "capability_gap.resolve", "capability_gap.promote",
+        "scenario.record", "audit.export",
+    )},
+    **{n: "safe" for n in (
+        "audit.classify", "audit.digest", "capability_gap.list", "capability_gap.report",
+        "desktop_app.find", "emulator.list", "emulator.providers", "exec.echo", "exec.ping",
+        "exec.snapshot", "hooks.list", "input_helper.health", "mission.autopilot_artifacts",
+        "mission.autopilot_cancel", "mission.autopilot_list", "mission.autopilot_report",
+        "mission.autopilot_status", "mission.control_status", "scenario.flight_report",
+        "scenario.records", "skill.list", "subagent.list",
+    )},
+}
+
+
 def classify_tool_risk(tool: object) -> str:
     name = str(tool or "").strip()
     if any(name.startswith(prefix) for prefix in _DANGEROUS_PREFIXES) or name in _DANGEROUS_TOOLS:
@@ -100,6 +130,8 @@ def classify_tool_risk(tool: object) -> str:
         return "medium"
     if name in _SAFE_TOOLS:
         return "safe"
+    if name in _CLASSIFIED_UNKNOWN_TOOLS:
+        return _CLASSIFIED_UNKNOWN_TOOLS[name]
     # v4.96.0: an agent-authored custom tool inherits the risk of the built-in
     # tool it wraps (same idea as scenarios.runtime.derive_scenario_risk).
     # Lazy import keeps policy<->custom_tools free of a load-time cycle; the

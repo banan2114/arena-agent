@@ -343,6 +343,25 @@ def _execution_on_write_error(target_path: Path, home: Path, *,
     return None
 
 
+# The package that holds the bridge's own code (arena/). Its autonomy/ subpackage is source.
+_BRIDGE_SOURCE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _is_under_dir(target_path: Path, directory: Path) -> bool:
+    try:
+        target_path.resolve().relative_to(directory.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def _is_under_agent_autonomy(target_path: Path) -> bool:
+    """True when the path is inside the agent's own ``autonomy`` state directory."""
+    from arena.home import agent_home
+
+    return _is_under_dir(target_path, agent_home() / "autonomy")
+
+
 def _path_hits_sensitive_prefix(target_path: Path, home: Path) -> str | None:
     """Return the offending prefix when ``target_path`` lives
     inside one of the sensitive directory prefixes, or ``None``
@@ -364,6 +383,9 @@ def _path_hits_sensitive_prefix(target_path: Path, home: Path) -> str | None:
     Returns the human-readable prefix name so the caller can
     include it in the error message.
     """
+    # The agent's own posture file is sensitive wherever the base is (#878).
+    if _is_under_agent_autonomy(target_path):
+        return "autonomy"
     try:
         rel = target_path.resolve().relative_to(home.resolve())
     except ValueError:
@@ -375,6 +397,10 @@ def _path_hits_sensitive_prefix(target_path: Path, home: Path) -> str | None:
         return None
     for prefix in SENSITIVE_DIR_PREFIXES:
         segs = prefix.casefold().split("/")
+        if prefix == "autonomy" and _is_under_dir(target_path, _BRIDGE_SOURCE_ROOT):
+            # #878: the bridge's own sources (arena/autonomy/...) are code, not the
+            # operator's posture. Elsewhere the segment keeps its usual meaning.
+            continue
         # Single-segment prefix: match anywhere in the path.
         if len(segs) == 1:
             if segs[0] in parts:

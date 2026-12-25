@@ -127,9 +127,14 @@ def test_ext_call_blocked_while_halted_even_though_safe():
 
 @pytest.mark.parametrize("non_readonly_tool", [
     "totally.made_up",   # genuinely unknown -> fail closed
-    "exec.ping",         # harmless but policy-unknown -> fail closed too
 ])
 def test_unknown_or_alias_tool_fail_closed_while_halted(non_readonly_tool):
     ctrl._control_halt()
     block = ctrl._agent_halt_block_for_tool(non_readonly_tool)
     assert block is not None and block["risk"] == "unknown"
+
+
+def test_read_only_ping_passes_the_halt_gate_now_it_is_classified():
+    # #765: exec.ping is a liveness reply; it is rated safe, so a halted agent can still ask.
+    ctrl._control_halt()
+    assert ctrl._agent_halt_block_for_tool("exec.ping") is None

@@ -80,11 +80,14 @@ _HIGH_RISK_TOOLS = frozenset({
     "service.restart", "service.stop",
     "tunnels.start", "tunnels.stop",
     "git.push",
+    "secrets.get",
 })
 
 _CRITICAL_RISK_TOOLS = frozenset({
     "admin.update.apply",
     "control.halt",
+    # #801: arbitrary command as root / as the operator; rated low before.
+    "sudo.run", "admin.run",
 })
 
 _MEDIUM_RISK_PREFIXES = [

@@ -15,7 +15,11 @@ from __future__ import annotations
 import codecs
 import os
 import stat
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any, BinaryIO
+
+from arena.files.open_checked import OpenRefused, open_verified
 
 DEFAULT_MAX_BYTES = 200_000
 
@@ -60,8 +64,13 @@ def _notice(shown: int, left: int, known: str) -> str:
     )
 
 
-def read_answer(path: str | os.PathLike[str], wanted: Any = None) -> dict[str, Any]:
-    """Read the file at `path` and return the MCP answer of `fs.read`."""
+def read_answer(path: str | os.PathLike[str], wanted: Any = None,
+                recheck: Callable[[Path], str | None] | None = None) -> dict[str, Any]:
+    """Read the file at `path` and return the MCP answer of `fs.read`.
+
+    ``recheck`` (#881), when given, is asked about the file the read really opens; a refusal
+    is returned as the tool's error, and the file is never read.
+    """
     limit = DEFAULT_MAX_BYTES if wanted is None else wanted
     if isinstance(limit, int) and limit < 0:
         # `read(-1)` means "to the end" in Python. Here it would be a limit
@@ -70,7 +79,11 @@ def read_answer(path: str | os.PathLike[str], wanted: Any = None) -> dict[str, A
             "isError": True,
             "content": [{"type": "text", "text": f"ERROR: max_bytes must be 0 or more, got {limit}"}],
         }
-    with open(path, "rb") as handle:
+    try:
+        handle = open_verified(path, recheck, "rb") if recheck is not None else open(path, "rb")
+    except OpenRefused as refused:
+        return {"isError": True, "content": [{"type": "text", "text": f"BLOCKED: {refused}"}]}
+    with handle:
         data = handle.read(limit)
         left, known = _left(handle, len(data), limit)
     if not left:

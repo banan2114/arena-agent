@@ -47,6 +47,8 @@ SENSITIVE_KEY_SUBSTRINGS: frozenset[str] = frozenset({
     "token", "authorization", "password", "secret",
     "api_key", "apikey", "credential", "passphrase",
     "private_key", "privatekey",
+    # #806: credential names the list above missed.
+    "passwd", "jwt", "access_key", "accesskey",
 })
 
 
