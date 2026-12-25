@@ -14,7 +14,14 @@ def _rate_limit_checks(g: MutableMapping[str, Any], env: RuntimeEnv) -> tuple[An
     """Build the per-endpoint and the per-address limiter around one roster lookup per request."""
     def role(request: web.Request) -> tuple[bool, str]:
         if "_rl_role" not in request:
-            request["_rl_role"] = g["check_auth_with_role"](request)
+            is_auth, role_name = g["check_auth_with_role"](request)
+            # #538: a valid multi-agent token is a known caller. The roster lookup
+            # above does not know `agent-<id>-<hex>`, so without this every agent
+            # was counted as an anonymous caller of its address.
+            check_auth = g.get("check_auth")
+            if not is_auth and check_auth is not None and check_auth(request) and "agent_id" in request:
+                is_auth, role_name = True, f"agent:{request['agent_id']}"
+            request["_rl_role"] = (is_auth, role_name)
         return request["_rl_role"]
 
     def per_endpoint(request: web.Request) -> web.Response | None:

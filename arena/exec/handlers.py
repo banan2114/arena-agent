@@ -247,6 +247,8 @@ def make_exec_handlers(ctx: ExecHandlerContext) -> ExecHandlers:
         try:
             timeout = min(int(request.headers.get("X-Arena-Timeout", cfg["timeout"])),
                           cfg["max_timeout"])
+            if timeout <= 0:  # a negative header is not a timeout (#134)
+                timeout = int(cfg["timeout"])
         except (TypeError, ValueError):
             timeout = int(cfg["timeout"])
         max_output = int(cfg["max_output"])
